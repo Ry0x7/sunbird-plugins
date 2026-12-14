@@ -1,0 +1,403 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import vm from "node:vm";
+import { createServer, sanitizeSegments } from "../receiver/brain-receiver.mjs";
+
+const PLUGIN_PATH = new URL("../plugin/forum-brain.js", import.meta.url);
+
+// ---------------------------------------------------------------- fixtures
+
+const G99 = { id: "99", name: "Nine Labs" };
+const G100 = { id: "100", name: "Tiny Guild" };
+const CH = {
+  id: "555",
+  type: 15,
+  name: "hardware-help",
+  guild_id: "99",
+  available_tags: [{ id: "tag-solved", name: "solved" }],
+};
+const CH_TEXT = { id: "600", type: 0, name: "general", guild_id: "99" };
+const CH2 = { id: "666", type: 15, name: "small-talk", guild_id: "100", available_tags: [] };
+
+const T1 = {
+  id: "777", type: 11, guild_id: "99", parent_id: "555", owner_id: "u1",
+  name: "Fixing the flux capacitor noise", member_count: 3, message_count: 3,
+  thread_metadata: {
+    archived: false,
+    create_timestamp: "2026-12-01T10:00:00.000+00:00",
+    archive_timestamp: "2026-12-01T10:00:00.000+00:00",
+  },
+  applied_tags: ["tag-solved"],
+};
+const T2 = {
+  id: "888", type: 11, guild_id: "99", parent_id: "555", owner_id: "u2",
+  name: "Small question", member_count: 1, message_count: 1,
+  thread_metadata: {
+    archived: true,
+    create_timestamp: "2026-12-02T08:00:00.000+00:00",
+    archive_timestamp: "2026-12-03T08:00:00.000+00:00",
+  },
+  applied_tags: [],
+};
+const T3 = {
+  id: "310", type: 11, guild_id: "100", parent_id: "666", owner_id: "u3",
+  name: "Active post", member_count: 1, message_count: 1,
+  thread_metadata: {
+    archived: false,
+    create_timestamp: "2026-12-04T08:00:00.000+00:00",
+    archive_timestamp: "2026-12-04T08:00:00.000+00:00",
+  },
+  applied_tags: [],
+};
+const T4 = {
+  id: "320", type: 11, guild_id: "100", parent_id: "666", owner_id: "u4",
+  name: "Old post", member_count: 1, message_count: 1,
+  thread_metadata: {
+    archived: true,
+    create_timestamp: "2026-12-05T08:00:00.000+00:00",
+    archive_timestamp: "2026-12-06T08:00:00.000+00:00",
+  },
+  applied_tags: [],
+};
+
+const SIKA = { id: "700111", username: "sika", global_name: "Sika" };
+const CARL = { id: "700999", username: "carl-bot", bot: true };
+const CHR = { id: "700222", username: "chryypt" };
+const NYX = { id: "700333", username: "nyx" };
+
+const M1 = {
+  id: "700", type: 0, author: SIKA,
+  content: "The noise started after the update.",
+  timestamp: "2026-12-01T10:00:00.000+00:00",
+  edited_timestamp: "2026-12-01T10:30:00.000+00:00",
+  attachments: [{ filename: "coil.jpg", content_type: "image/jpeg", size: 209000, url: "https://cdn.example/coil.jpg" }],
+  embeds: [], reactions: [],
+};
+const M2 = {
+  id: "800", type: 0, author: CARL, content: "I logged this thread.",
+  timestamp: "2026-12-01T10:02:00.000+00:00", edited_timestamp: null,
+  attachments: [], embeds: [], reactions: [],
+};
+const M3 = {
+  id: "900", type: 19, author: CHR,
+  message_reference: { message_id: "700", channel_id: "777" },
+  content: "Ping <@700111> in <#555> for role <@&900001>",
+  timestamp: "2026-12-01T11:00:00.000+00:00", edited_timestamp: null,
+  attachments: [],
+  embeds: [{ type: "link", title: "Coil docs", url: "https://example.com/coil", description: "Read the docs first." }],
+  reactions: [
+    { count: 2, emoji: { id: null, name: "👍" } },
+    { count: 1, emoji: { id: "e5", name: "blobwave" } },
+  ],
+};
+const MN2 = {
+  id: "870", type: 0, author: NYX, content: "short q",
+  timestamp: "2026-12-02T08:00:00.000+00:00", edited_timestamp: null,
+  attachments: [], embeds: [], reactions: [],
+};
+const MN3 = {
+  id: "311", type: 0, author: NYX, content: "active post body",
+  timestamp: "2026-12-04T09:00:00.000+00:00", edited_timestamp: null,
+  attachments: [], embeds: [], reactions: [],
+};
+const MN4 = {
+  id: "321", type: 0, author: NYX, content: "old post body",
+  timestamp: "2026-12-05T09:00:00.000+00:00", edited_timestamp: null,
+  attachments: [], embeds: [], reactions: [],
+};
+
+function route(pathname, params) {
+  switch (pathname) {
+    case "/users/@me/guilds": return [G99, G100];
+    case "/channels/555": return CH;
+    case "/channels/600": return CH_TEXT;
+    case "/channels/666": return CH2;
+    case "/channels/777": return T1;
+    case "/channels/888": return T2;
+    case "/guilds/99": return G99;
+    case "/guilds/100": return G100;
+    case "/guilds/99/roles": return [{ id: "900001", name: "mod" }];
+    case "/guilds/100/roles": return [];
+    case "/guilds/99/channels": return [CH, CH_TEXT];
+    case "/guilds/100/channels": return [CH2];
+    case "/channels/555/threads": return { threads: [T1, T2], has_more: false, members: [] };
+    case "/channels/666/threads": return { __status: 404 };
+    case "/guilds/100/threads/active": return { threads: [T3], members: [] };
+    case "/channels/666/threads/archived/public": return { threads: [T3, T4], has_more: false };
+    case "/channels/777/messages": return params.get("limit") === "1" ? [M3] : [M3, M2, M1];
+    case "/channels/888/messages": return [MN2];
+    case "/channels/310/messages": return [MN3];
+    case "/channels/320/messages": return [MN4];
+    default: return undefined;
+  }
+}
+
+// ---------------------------------------------------------------- harness
+
+function parseRoute(full) {
+  const raw = String(full);
+  const q = raw.indexOf("?");
+  const pathname = q === -1 ? raw : raw.slice(0, q);
+  const params = new Map();
+  if (q !== -1) {
+    for (const kv of raw.slice(q + 1).split("&")) {
+      const eq = kv.indexOf("=");
+      if (eq !== -1) params.set(kv.slice(0, eq), decodeURIComponent(kv.slice(eq + 1)));
+    }
+  }
+  return { pathname, params };
+}
+
+function makeRes(status, body) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    async json() { return body; },
+    async text() { return JSON.stringify(body); },
+  };
+}
+
+function loadPlugin() {
+  const source = readFileSync(PLUGIN_PATH, "utf8");
+  const storageMap = new Map();
+  const posts = [];
+  const replies = [];
+  const toasts = [];
+  const copies = [];
+  const sleeps = [];
+  const registered = [];
+  const actions = [];
+  const state = { rateLimitOnce: new Map(), fetchThrows: false };
+  const settingsValues = {};
+
+  const mockPhoenix = {
+    settings: {
+      define(schema) {
+        for (const [key, spec] of Object.entries(schema)) {
+          if ("default" in spec) settingsValues[key] = spec.default;
+        }
+        return settingsValues;
+      },
+    },
+    storage: {
+      get: (k) => (storageMap.has(k) ? storageMap.get(k) : undefined),
+      set: (k, v) => { storageMap.set(k, v); },
+      delete: (k) => { storageMap.delete(k); },
+      keys: () => [...storageMap.keys()],
+    },
+    commands: { register: (o) => registered.push(o) },
+    ui: {
+      addMessageAction: (o) => actions.push(o),
+      toast: (t) => toasts.push(t),
+      copy: (t) => copies.push(t),
+      notify: () => {},
+    },
+    discord: {
+      async get(fullPath) {
+        const { pathname, params } = parseRoute(fullPath);
+        if (state.rateLimitOnce.has(pathname)) {
+          const retryAfter = state.rateLimitOnce.get(pathname);
+          state.rateLimitOnce.delete(pathname);
+          return makeRes(429, { retry_after: retryAfter, global: false });
+        }
+        const out = route(pathname, params);
+        if (out && out.__status !== undefined) return makeRes(out.__status, out.body ?? {});
+        if (out === undefined) return makeRes(404, {});
+        return makeRes(200, out);
+      },
+    },
+    async fetch(url, init) {
+      if (state.fetchThrows) throw new Error("connect ECONNREFUSED");
+      posts.push({ url, body: init && init.body });
+      return makeRes(200, { ok: true, wrote: "x" });
+    },
+    async sleep(ms) { sleeps.push(ms); },
+    log: () => {},
+    onUnload: () => {},
+  };
+
+  vm.runInNewContext(source, { phoenix: mockPhoenix }, { filename: "forum-brain.js" });
+  return { mockPhoenix, storageMap, posts, replies, toasts, copies, sleeps, registered, actions, state, settingsValues };
+}
+
+function makeCtx(env, channelId) {
+  return { channelId, currentUserId: "u2", reply: (t) => env.replies.push(t) };
+}
+
+async function pollUntil(fn, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(fn(), "condition not met before timeout");
+}
+
+function command(env, name) {
+  const cmd = env.registered.find((c) => c.name === name);
+  assert.ok(cmd, "command " + name + " is registered");
+  return cmd;
+}
+
+// ---------------------------------------------------------------- plugin tests
+
+test("export-forum exports every thread with hydrated, AI-readable markdown", async () => {
+  const env = loadPlugin();
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+
+  assert.equal(env.posts.length, 2, "both threads are posted to the receiver");
+  const t1 = env.posts.find((p) => p.body.path.endsWith("_777.md"));
+  const t2 = env.posts.find((p) => p.body.path.endsWith("_888.md"));
+  assert.ok(t1 && t2, "one post per thread");
+
+  assert.equal(t1.body.path, "nine-labs/hardware-help/2026-12-01_fixing-the-flux-capacitor-noise_777.md");
+  const md = t1.body.content;
+  assert.match(md, /^title: "Fixing the flux capacitor noise"$/m);
+  assert.match(md, /^source: "discord-forum"$/m);
+  assert.match(md, /^guild: "Nine Labs"$/m);
+  assert.match(md, /^channel: "hardware-help"$/m);
+  assert.match(md, /^channel_type: "forum"$/m);
+  assert.match(md, /^thread_id: "777"$/m);
+  assert.match(md, /^thread_author: "Sika"$/m);
+  assert.match(md, /^archived: false$/m);
+  assert.match(md, /^message_count: 3$/m);
+  assert.match(md, /^participants: \["Sika", "carl-bot \(bot\)", "chryypt"\]$/m);
+  assert.match(md, /^tags: \["solved"\]$/m);
+  assert.match(md, /^exported_by: "forum-brain 0\.1\.1"$/m);
+  assert.match(md, /^# Fixing the flux capacitor noise$/m);
+  assert.match(md, /\*\*Sika\*\* · 2026-12-01T10:00:00\.000\+00:00 · edited/);
+  assert.match(md, /Ping @Sika in #hardware-help for role @mod/);
+  assert.match(md, /^> reply to @Sika$/m);
+  assert.match(md, /- attachment: coil\.jpg · image\/jpeg · 204\.1 KB · https:\/\/cdn\.example\/coil\.jpg/);
+  assert.match(md, /- embed: Coil docs · https:\/\/example\.com\/coil/);
+  assert.match(md, /\*reactions: 👍 ×2 · :blobwave: ×1\*/);
+  assert.ok(
+    md.indexOf("The noise started") < md.indexOf("I logged this thread.") &&
+      md.indexOf("I logged this thread.") < md.indexOf("Ping @Sika"),
+    "messages render in chronological order"
+  );
+
+  assert.equal(env.storageMap.get("lastExport:777"), "900");
+  assert.equal(env.storageMap.get("lastExport:888"), "870");
+  assert.ok(env.replies.some((r) => r.includes("Exported 2, skipped 0, failed 0")), env.replies.join(" | "));
+});
+
+test("export-forum run inside a thread resolves the parent forum channel", async () => {
+  const env = loadPlugin();
+  await command(env, "export-forum").execute("", makeCtx(env, "777"));
+  assert.equal(env.posts.length, 2);
+  assert.ok(env.replies.some((r) => r.includes("#hardware-help")));
+});
+
+test("skipUnchanged skips threads with no new messages since the last export", async () => {
+  const env = loadPlugin();
+  env.storageMap.set("lastExport:888", "870");
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.equal(env.posts.length, 1);
+  assert.ok(env.posts[0].body.path.endsWith("_777.md"));
+  assert.ok(env.replies.some((r) => r.includes("skipped 1")));
+});
+
+test("thread listing falls back to active + archived endpoints and dedupes", async () => {
+  const env = loadPlugin();
+  await command(env, "export-guild").execute("", makeCtx(env, "666"));
+  const paths = env.posts.map((p) => p.body.path);
+  assert.equal(paths.length, 2, "active and archived threads each export once");
+  assert.equal(paths.filter((p) => p.endsWith("_310.md")).length, 1);
+  assert.ok(paths.some((p) => p.endsWith("_320.md")));
+  assert.ok(paths.every((p) => p.startsWith("tiny-guild/small-talk/")));
+});
+
+test("export-all walks every guild and reports a summary", async () => {
+  const env = loadPlugin();
+  await command(env, "export-all").execute("", makeCtx(env, "555"));
+  assert.equal(env.posts.length, 4, "both guilds export all their threads");
+  assert.ok(env.replies.some((r) => r.includes("Backfill finished") && r.includes("Exported 4, skipped 0, failed 0")), env.replies.join(" | "));
+});
+
+test("a 429 from Discord is retried after waiting", async () => {
+  const env = loadPlugin();
+  env.state.rateLimitOnce.set("/guilds/99/roles", 0.001);
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.ok(env.sleeps.includes(101), "retry waited 101 ms, got: " + env.sleeps.join(","));
+  assert.equal(env.posts.length, 2);
+});
+
+test("a dead receiver stops bulk exports without clipboard spam", async () => {
+  const env = loadPlugin();
+  env.state.fetchThrows = true;
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.equal(env.posts.length, 0);
+  assert.equal(env.copies.length, 0);
+  assert.ok(env.replies.some((r) => r.includes("Stopped: receiver unreachable")), env.replies.join(" | "));
+  assert.equal(env.storageMap.size, 0, "nothing is marked exported when delivery fails");
+});
+
+test("a dead receiver falls back to the clipboard for a single-thread export", async () => {
+  const env = loadPlugin();
+  env.state.fetchThrows = true;
+  const action = env.actions[0];
+  assert.ok(action, "message action is registered");
+  action.onPress({ channelId: "777", messageId: "900", currentUserId: "u2", reply: (t) => env.replies.push(t) });
+  await pollUntil(() => env.copies.length === 1, 2000);
+  assert.match(env.copies[0], /# Fixing the flux capacitor noise/);
+  assert.match(env.copies[0], /title: "Fixing the flux capacitor noise"/);
+  assert.equal(env.storageMap.get("lastExport:777"), "900");
+});
+
+test("the message action rejects non-forum threads politely", async () => {
+  const env = loadPlugin();
+  const action = env.actions[0];
+  action.onPress({ channelId: "555", messageId: "1", currentUserId: "u2", reply: () => {} });
+  await pollUntil(() => env.toasts.length > 0, 2000);
+  assert.match(env.toasts.join(" | "), /not in a thread|does not live in a forum/i);
+});
+
+// ---------------------------------------------------------------- receiver tests
+
+test("receiver saves files, blocks traversal, and reports health", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "brain-recv-"));
+  const srv = createServer({ root: dir });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const health = await (await fetch(base + "/health")).json();
+    assert.equal(health.ok, true);
+    assert.equal(health.root, path.resolve(dir));
+
+    const content = "---\ntitle: hi\n---\n\nhello";
+    const save = await (
+      await fetch(base + "/thread", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: "nine-labs/hardware-help/2026-12-01_thread_777.md", content, meta: { thread_id: "777" } }),
+      })
+    ).json();
+    assert.equal(save.ok, true);
+    assert.equal(readFileSync(save.wrote, "utf8"), content);
+    assert.ok(save.wrote.startsWith(path.resolve(dir)));
+
+    const escape = await fetch(base + "/thread", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: "../escape.md", content: "x" }),
+    });
+    assert.equal(escape.status, 400);
+
+    const badContent = await fetch(base + "/thread", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: "a/b.md", content: 42 }),
+    });
+    assert.equal(badContent.status, 400);
+  } finally {
+    srv.close();
+  }
+
+  assert.equal(sanitizeSegments("../x"), null);
+  assert.equal(sanitizeSegments("a/..\\/b"), null);
+  assert.deepEqual(sanitizeSegments("g/c/f.md"), ["g", "c", "f.md"]);
+});
