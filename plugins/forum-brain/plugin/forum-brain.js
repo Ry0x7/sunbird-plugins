@@ -1,11 +1,11 @@
 // @description Export Discord forum threads as AI-readable Markdown into your brain system via a local receiver
-// @version 0.1.1
+// @version 0.1.2
 // @author Ry0x7
 // @permissions discord http
 
 "use strict";
 
-const PLUGIN_VERSION = "forum-brain 0.1.1";
+const PLUGIN_VERSION = "forum-brain 0.1.2";
 const LAST_KEY = "lastExport:";
 const FORUM_TYPES = [15, 16]; // GUILD_FORUM, GUILD_MEDIA
 const THREAD_TYPES = [11, 12]; // public thread, private thread
@@ -59,12 +59,20 @@ const settings = phoenix.settings.define({
 
 // ---------------------------------------------------------------- helpers
 
+// Some Sunbird builds have no phoenix.log member; calling it at load time
+// killed the install ("not a function", line in the startup log call).
+// Route every log line through this guard instead.
+function plog(msg) {
+  if (typeof phoenix.log === "function") phoenix.log(msg);
+  else if (typeof console !== "undefined" && typeof console.log === "function") console.log(msg);
+}
+
 function runBackground(fn) {
   Promise.resolve()
     .then(fn)
     .catch((err) => {
       const msg = (err && err.message) || String(err);
-      phoenix.log("forum-brain error: " + msg);
+      plog("forum-brain error: " + msg);
       phoenix.ui.toast("Forum export failed: " + msg);
     });
 }
@@ -100,7 +108,7 @@ async function apiGet(path, opts) {
       } catch (err) {
         // not JSON; keep the default wait
       }
-      phoenix.log("rate limited on " + path + ", waiting " + waitMs + " ms");
+      plog("rate limited on " + path + ", waiting " + waitMs + " ms");
       await phoenix.sleep(waitMs);
       continue;
     }
@@ -482,7 +490,7 @@ async function exportThread(ctx) {
   if (delivered) {
     phoenix.storage.set(LAST_KEY + thread.id, fetched.newestId || thread.id);
     stats.exported += 1;
-    phoenix.log("exported " + doc.path);
+    plog("exported " + doc.path);
   }
 }
 
@@ -751,4 +759,4 @@ phoenix.onUnload(() => {
   RUNNING = false;
 });
 
-phoenix.log("forum-brain " + "0.1.1" + " loaded");
+plog("forum-brain 0.1.2 loaded");
