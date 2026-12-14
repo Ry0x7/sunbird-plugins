@@ -1,11 +1,11 @@
 // @description Export Discord forum threads as AI-readable Markdown into your brain system via a local receiver
-// @version 0.1.2
+// @version 0.1.3
 // @author Ry0x7
 // @permissions discord http
 
 "use strict";
 
-const PLUGIN_VERSION = "forum-brain 0.1.2";
+const PLUGIN_VERSION = "forum-brain 0.1.3";
 const LAST_KEY = "lastExport:";
 const FORUM_TYPES = [15, 16]; // GUILD_FORUM, GUILD_MEDIA
 const THREAD_TYPES = [11, 12]; // public thread, private thread
@@ -752,6 +752,65 @@ phoenix.ui.addMessageAction({
   },
 });
 
+// ---------------------------------------------------------------- channel menu
+
+// Forum channels have no message composer, so slash commands cannot run
+// from the forum view itself. This channel menu entry is the primary way
+// to export a forum: right-click the forum (or a thread inside it, which
+// resolves to the parent forum) and pick "Export forum to brain". The
+// entry validates the target on press and explains when it is not a forum.
+if (typeof phoenix.ui.addMenuAction === "function") {
+  phoenix.ui.addMenuAction({
+    target: "channel",
+    label: "Export forum to brain",
+    onPress(ctx) {
+      runBackground(async () => {
+        if (!(await acquireRun())) return;
+        try {
+          const say = (text) => {
+            if (ctx && typeof ctx.reply === "function") ctx.reply(text);
+            else if (typeof phoenix.ui.toast === "function") phoenix.ui.toast(text);
+          };
+          if (!ctx || !ctx.channelId) {
+            say("Right-click a forum channel first.");
+            return;
+          }
+          const resolved = await resolveChannelContext(ctx.channelId);
+          if (resolved.error) {
+            say(resolved.error);
+            return;
+          }
+          const channel = resolved.channel;
+          const guild = await apiGet("/guilds/" + channel.guild_id);
+          const channels = await listGuildChannels(guild.id);
+          const channelNames = new Map();
+          for (const c of channels) channelNames.set(c.id, c.name);
+          const stats = newStats();
+          say("Exporting every thread in #" + channel.name + "...");
+          try {
+            const total = await exportForumChannel(guild, channel, channelNames, stats, null);
+            say("#" + channel.name + ": " + total + " threads. " + statsLine(stats));
+          } catch (err) {
+            if (err && err.isReceiver) {
+              say(
+                "Stopped: receiver unreachable. " + statsLine(stats) +
+                  " Start the receiver and run again; already-exported threads are skipped."
+              );
+              return;
+            }
+            throw err;
+          }
+          if (stats.errors.length > 0) {
+            say("Problems:\n- " + stats.errors.slice(0, 10).join("\n- "));
+          }
+        } finally {
+          releaseRun();
+        }
+      });
+    },
+  });
+}
+
 // ---------------------------------------------------------------- lifecycle
 
 phoenix.onUnload(() => {
@@ -759,4 +818,4 @@ phoenix.onUnload(() => {
   RUNNING = false;
 });
 
-plog("forum-brain 0.1.2 loaded");
+plog("forum-brain 0.1.3 loaded");
