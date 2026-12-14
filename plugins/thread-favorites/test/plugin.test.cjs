@@ -35,7 +35,7 @@ function load(overrides) {
     removed: [],
   };
   const storage = new Map();
-  const settings = { maxThreads: 25, showArchived: false };
+  const settings = { maxThreads: 25, showArchived: true };
   const now = new Date().toISOString();
   const threads = [
     {
@@ -196,7 +196,7 @@ test("favoriting persists the channel and the page lists its active threads", as
   assert.equal(app.calls.urls[app.calls.urls.length - 1], "discord://discord.com/channels/g1/t1");
 });
 
-test("archived threads are opt-in", async () => {
+test("archived threads are included by default and can be turned off", async () => {
   const archivedThread = {
     id: "t3",
     name: "closed-ticket",
@@ -214,14 +214,19 @@ test("archived threads are opt-in", async () => {
   await app.calls.headerButtons[0].onPress();
   await settle();
 
-  assert.ok(!app.calls.paths.some((entry) => entry.includes("archived")));
+  assert.ok(app.calls.paths.some((entry) => entry.includes("archived")), "archived fetched by default");
+  assert.ok(JSON.stringify(app.calls.pages[app.calls.pages.length - 1].sections).includes("closed-ticket"));
 
-  app.settings.showArchived = true;
+  app.settings.showArchived = false;
   await app.calls.headerButtons[0].onPress();
   await settle();
 
-  assert.ok(app.calls.paths.some((entry) => entry.includes("archived")));
-  assert.ok(JSON.stringify(app.calls.pages[app.calls.pages.length - 1].sections).includes("closed-ticket"));
+  const rendered = JSON.stringify(app.calls.pages[app.calls.pages.length - 1].sections);
+  assert.ok(!rendered.includes("closed-ticket"), "turning the setting off hides archived threads");
+});
+
+test("showArchived defaults to on in the plugin settings", () => {
+  assert.match(CODE, /showArchived: \{[\s\S]*?default: true/);
 });
 
 test("remove action unfavorites the channel", async () => {
@@ -380,8 +385,32 @@ test("a readable cache with no matching threads is empty, not denied", async () 
   assert.ok(!rendered.includes("No access"));
 });
 
+test("cache threads merge in when REST lists are readable but empty", async () => {
+  const now = new Date().toISOString();
+  const app = load({
+    responses: {
+      "/channels/100/threads?limit=100": { threads: [], has_more: false },
+    },
+    remove: ["/guilds/g1/threads/active"],
+    stores: fakeStores({
+      threads: [
+        { id: "t1", name: "ticket-1", parent_id: "100", type: 11, guild_id: "g1", create_timestamp: now },
+      ],
+    }),
+  });
+  favoriteChannel(app);
+  await settle();
+  await app.calls.headerButtons[0].onPress();
+  await settle();
+
+  const rendered = JSON.stringify(app.calls.pages[app.calls.pages.length - 1].sections);
+  assert.ok(rendered.includes("ticket-1"), "cached thread listed despite empty REST result");
+  assert.ok(!rendered.includes("No access"));
+});
+
 test("without a stores surface the denied state is unchanged", async () => {
   const app = load({ remove: REST_REFUSED });
+  app.settings.showArchived = false;
   favoriteChannel(app);
   await settle();
   await app.calls.headerButtons[0].onPress();
