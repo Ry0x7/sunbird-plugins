@@ -1,11 +1,11 @@
 // @description Favorite channels and see all their threads on one dedicated page
-// @version 0.1.2
+// @version 0.1.3
 // @author Ry0x7
 // @permissions discord gateway
 
 "use strict";
 
-const VERSION = "0.1.2";
+const VERSION = "0.1.3";
 const STORE_KEY = "threadFavorites:v1";
 const THREAD_TYPES = [11, 12];
 const PAGE_TITLE = "Thread favorites";
@@ -21,7 +21,7 @@ const settings = phoenix.settings.define({
     type: "switch",
     title: "Include recently archived threads",
     description: "Also list recently archived public threads, not just active ones.",
-    default: true,
+    default: false,
   },
 });
 
