@@ -57,7 +57,8 @@ Nothing is sent anywhere except Discord itself and your own machine.
 
 | Trigger | What it does |
 |---|---|
-| `/export-forum` | Exports every thread of the forum (or media) channel you have open. Works from inside a thread too. |
+| Channel menu "Export forum to brain" | Right-click a forum (or media) channel to export every post in it. Forum channels have no message composer, so this is the main way to export from the forum view itself. Right-clicking a thread exports its parent forum. |
+| `/export-forum` | Exports every thread of the forum (or media) channel you have open. Forum channels have no composer, so run this from inside a thread; it resolves the parent forum. |
 | `/export-guild` | Exports every forum channel in the guild of the channel you have open. |
 | `/export-all` | Backfill. Walks every forum channel in every guild you are in. |
 | Message action "Export thread to brain" | Long-press a message inside a forum thread to export just that thread. If the receiver is down, the export goes to your clipboard instead. |

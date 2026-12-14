@@ -9,7 +9,7 @@ no build step. This library supersedes the standalone `sunbird-forum-brain` and
 
 | Plugin | What it does | Docs |
 |---|---|---|
-| **forum-brain** | Exports Discord forum threads as AI-readable Markdown (YAML frontmatter, hydrated mentions, chronological transcript) to a tiny local receiver that writes files for your brain system. Triggers: `/export-forum`, `/export-guild`, `/export-all`, plus a message action. | [plugins/forum-brain](plugins/forum-brain/README.md) |
+| **forum-brain** | Exports Discord forum threads as AI-readable Markdown (YAML frontmatter, hydrated mentions, chronological transcript) to a tiny local receiver that writes files for your brain system. Triggers: channel right-click menu, `/export-forum`, `/export-guild`, `/export-all`, plus a message action. | [plugins/forum-brain](plugins/forum-brain/README.md) |
 | **thread-favorites** | Favorite channels from the right-click menu and see all their threads on one dedicated page, newest first, refreshing live. | [plugins/thread-favorites](plugins/thread-favorites/README.md) |
 
 ## Install
