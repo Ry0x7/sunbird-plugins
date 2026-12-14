@@ -1,11 +1,11 @@
 // @description Favorite channels and see all their threads on one dedicated page
-// @version 0.1.1
+// @version 0.1.2
 // @author Ry0x7
 // @permissions discord gateway
 
 "use strict";
 
-const VERSION = "0.1.1";
+const VERSION = "0.1.2";
 const STORE_KEY = "threadFavorites:v1";
 const THREAD_TYPES = [11, 12];
 const PAGE_TITLE = "Thread favorites";
@@ -21,7 +21,7 @@ const settings = phoenix.settings.define({
     type: "switch",
     title: "Include recently archived threads",
     description: "Also list recently archived public threads, not just active ones.",
-    default: false,
+    default: true,
   },
 });
 
@@ -381,12 +381,13 @@ async function loadThreads(fav) {
       remember(guildActive);
     }
   }
-  if (!readable) {
-    const cached = await listCachedThreads(fav);
-    if (cached !== null) {
-      readable = true;
-      remember(cached);
-    }
+  // Merge the local cache even when REST answered: REST lists can miss
+  // threads the user never joined, while the cache (fed by thread sync)
+  // holds the broader active set. Deduped by id in `seen`.
+  const cached = await listCachedThreads(fav);
+  if (cached !== null) {
+    readable = true;
+    remember(cached);
   }
   if (settings.showArchived) {
     const archived = await listArchivedThreads(fav);
