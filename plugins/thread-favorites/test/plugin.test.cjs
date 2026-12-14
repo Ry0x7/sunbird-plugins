@@ -35,7 +35,7 @@ function load(overrides) {
     removed: [],
   };
   const storage = new Map();
-  const settings = { maxThreads: 25, showArchived: false };
+  const settings = {};
   const now = new Date().toISOString();
   const threads = [
     {
@@ -68,7 +68,14 @@ function load(overrides) {
   }
 
   const phoenix = {
-    settings: { define: () => settings },
+    settings: {
+      define: (schema) => {
+        for (const key of Object.keys(schema)) {
+          if ("default" in schema[key]) settings[key] = schema[key].default;
+        }
+        return settings;
+      },
+    },
     storage: {
       get: (key) => storage.get(key),
       set: (key, value) => storage.set(key, value),
@@ -137,6 +144,8 @@ function load(overrides) {
       copy: (text) => calls.copied.push(text),
     },
   };
+
+  if (opts.stores) phoenix.stores = { sql: opts.stores };
 
   vm.runInNewContext(CODE, { phoenix, console });
   return { calls, storage, settings, phoenix, responses };
@@ -212,7 +221,7 @@ test("archived threads are opt-in", async () => {
   await app.calls.headerButtons[0].onPress();
   await settle();
 
-  assert.ok(!app.calls.paths.some((entry) => entry.includes("archived")));
+  assert.ok(!app.calls.paths.some((entry) => entry.includes("archived")), "archived not fetched by default");
 
   app.settings.showArchived = true;
   await app.calls.headerButtons[0].onPress();
@@ -307,4 +316,107 @@ test("channel thread list takes precedence over guild active threads", async () 
 test("server-list entry uses a short label that does not clip", () => {
   const app = load();
   assert.equal(app.calls.serverButtons[0].label, "Threads");
+});
+
+// Phoenix GPUI appears not to implement the REST thread-list routes: both
+// /channels/{id}/threads and /guilds/{id}/threads/active are refused there
+// while singleton channel/guild GETs work, so the page showed "No access"
+// for a channel whose native Threads panel lists dozens of threads. The
+// cache fallback reads the same local store the panel uses.
+function fakeStores(rowsByTable) {
+  const sql = async (query) => {
+    if (query.indexOf("sqlite_master") !== -1) {
+      return Object.keys(rowsByTable).map((name) => ({ name }));
+    }
+    const match = query.match(/FROM\s+([A-Za-z0-9_]+)/);
+    if (match && Object.prototype.hasOwnProperty.call(rowsByTable, match[1])) {
+      return rowsByTable[match[1]];
+    }
+    throw new Error("no such table");
+  };
+  return sql;
+}
+
+const REST_REFUSED = ["/channels/100/threads?limit=100", "/guilds/g1/threads/active"];
+
+test("falls back to the local cache when both REST thread lists are refused", async () => {
+  const now = new Date().toISOString();
+  const app = load({
+    remove: REST_REFUSED,
+    stores: fakeStores({
+      threads: [
+        { id: "t1", name: "ticket-1", parent_id: "100", type: 11, guild_id: "g1", create_timestamp: now },
+        { id: "t2", name: "ticket-2", parent_id: "100", type: 12, guild_id: "g1", create_timestamp: now },
+        { id: "t9", name: "elsewhere", parent_id: "999", type: 11, guild_id: "g1" },
+        { id: "c5", name: "support", parent_id: "100", type: 0, guild_id: "g1" },
+      ],
+    }),
+  });
+  favoriteChannel(app);
+  await settle();
+  await app.calls.headerButtons[0].onPress();
+  await settle();
+
+  const page = app.calls.pages[app.calls.pages.length - 1];
+  const rendered = JSON.stringify(page.sections);
+  assert.ok(rendered.includes("ticket-1"), "cached thread t1 should be listed");
+  assert.ok(rendered.includes("ticket-2"), "cached thread t2 should be listed");
+  assert.ok(!rendered.includes("elsewhere"), "threads of other parents are excluded");
+  assert.ok(!rendered.includes("No access"), "cache fallback is not a permission failure");
+  const section = page.sections.find((entry) => String(entry.title).includes("support"));
+  assert.ok(section.title.includes("(2)"), "non-thread rows are filtered out, got: " + section.title);
+  const button = section.buttons.find((entry) => entry.label.includes("ticket-1"));
+  button.onPress();
+  assert.equal(app.calls.urls[app.calls.urls.length - 1], "discord://discord.com/channels/g1/t1");
+});
+
+test("a readable cache with no matching threads is empty, not denied", async () => {
+  const app = load({
+    remove: REST_REFUSED,
+    stores: fakeStores({
+      threads: [{ id: "t9", name: "elsewhere", parent_id: "999", type: 11, guild_id: "g1" }],
+    }),
+  });
+  favoriteChannel(app);
+  await settle();
+  await app.calls.headerButtons[0].onPress();
+  await settle();
+
+  const rendered = JSON.stringify(app.calls.pages[app.calls.pages.length - 1].sections);
+  assert.ok(rendered.includes("No active threads"));
+  assert.ok(!rendered.includes("No access"));
+});
+
+test("cache threads merge in when REST lists are readable but empty", async () => {
+  const now = new Date().toISOString();
+  const app = load({
+    responses: {
+      "/channels/100/threads?limit=100": { threads: [], has_more: false },
+    },
+    remove: ["/guilds/g1/threads/active"],
+    stores: fakeStores({
+      threads: [
+        { id: "t1", name: "ticket-1", parent_id: "100", type: 11, guild_id: "g1", create_timestamp: now },
+      ],
+    }),
+  });
+  favoriteChannel(app);
+  await settle();
+  await app.calls.headerButtons[0].onPress();
+  await settle();
+
+  const rendered = JSON.stringify(app.calls.pages[app.calls.pages.length - 1].sections);
+  assert.ok(rendered.includes("ticket-1"), "cached thread listed despite empty REST result");
+  assert.ok(!rendered.includes("No access"));
+});
+
+test("without a stores surface the denied state is unchanged", async () => {
+  const app = load({ remove: REST_REFUSED });
+  favoriteChannel(app);
+  await settle();
+  await app.calls.headerButtons[0].onPress();
+  await settle();
+
+  const rendered = JSON.stringify(app.calls.pages[app.calls.pages.length - 1].sections);
+  assert.ok(rendered.includes("No access to this channel's threads"));
 });
