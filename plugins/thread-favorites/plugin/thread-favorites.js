@@ -1,11 +1,11 @@
 // @description Favorite channels and see all their threads on one dedicated page
-// @version 0.1.0
+// @version 0.1.1
 // @author Ry0x7
 // @permissions discord gateway
 
 "use strict";
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 const STORE_KEY = "threadFavorites:v1";
 const THREAD_TYPES = [11, 12];
 const PAGE_TITLE = "Thread favorites";
@@ -266,6 +266,83 @@ async function listGuildActiveThreads(fav) {
   return matched;
 }
 
+// Phoenix GPUI feeds its Threads panel from the local cache and appears not
+// to implement the REST thread-list routes at all: /channels/{id}/threads and
+// /guilds/{id}/threads/active both come back refused there, while singleton
+// channel/guild GETs work. When REST is refused, read the same local cache
+// through phoenix.stores. The cache schema is not documented, so discover it
+// at runtime (sqlite_master), scan thread/channel-like tables, and normalize
+// rows defensively. Any failure degrades to the previous denied behavior.
+function threadFromCacheRow(row) {
+  if (!row || row.id === undefined || row.id === null || row.id === "") return null;
+  const type = row.type;
+  if (type !== undefined && type !== null && THREAD_TYPES.indexOf(Number(type)) === -1) return null;
+  const parent =
+    row.parent_id !== undefined ? row.parent_id
+    : row.parentId !== undefined ? row.parentId
+    : row.parent !== undefined ? row.parent
+    : row.channel_id !== undefined ? row.channel_id
+    : row.channelId;
+  return {
+    id: String(row.id),
+    name: String(row.name || "untitled thread"),
+    parent_id: parent !== undefined && parent !== null ? String(parent) : "",
+    guild_id:
+      row.guild_id !== undefined ? String(row.guild_id)
+      : row.guildId !== undefined ? String(row.guildId)
+      : "",
+    thread_metadata: {
+      create_timestamp: row.create_timestamp || row.created_at || row.createdAt || "",
+      archive_timestamp: row.archive_timestamp || "",
+    },
+    last_message_id: row.last_message_id || row.lastMessageId || "",
+  };
+}
+
+async function listCachedThreads(fav) {
+  const stores = phoenix.stores;
+  if (!stores || typeof stores.sql !== "function") return null;
+  let tables;
+  try {
+    tables = await stores.sql(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND (lower(name) LIKE ? OR lower(name) LIKE ?)",
+      "%thread%",
+      "%channel%"
+    );
+  } catch (err) {
+    return null;
+  }
+  if (!Array.isArray(tables)) return null;
+  const names = [];
+  for (const entry of tables) {
+    const name = entry && entry.name;
+    if (typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) names.push(name);
+  }
+  names.sort((a, b) => {
+    const at = a.toLowerCase().indexOf("thread") !== -1 ? 0 : 1;
+    const bt = b.toLowerCase().indexOf("thread") !== -1 ? 0 : 1;
+    return at - bt;
+  });
+  let readable = false;
+  for (const table of names) {
+    let rows;
+    try {
+      rows = await stores.sql("SELECT * FROM " + table + " LIMIT 500");
+    } catch (err) {
+      continue;
+    }
+    if (!Array.isArray(rows)) continue;
+    readable = true;
+    const matched = [];
+    for (const row of rows) {
+      const thread = threadFromCacheRow(row);
+      if (thread && thread.parent_id === String(fav.id)) matched.push(thread);
+    }
+    if (matched.length > 0) return matched;
+  }
+  return readable ? [] : null;
+}
+
 async function listArchivedThreads(fav) {
   let body;
   try {
@@ -302,6 +379,13 @@ async function loadThreads(fav) {
     if (guildActive !== null) {
       readable = true;
       remember(guildActive);
+    }
+  }
+  if (!readable) {
+    const cached = await listCachedThreads(fav);
+    if (cached !== null) {
+      readable = true;
+      remember(cached);
     }
   }
   if (settings.showArchived) {
