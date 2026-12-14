@@ -1,11 +1,11 @@
 // @description Export Discord forum threads as AI-readable Markdown into your brain system via a local receiver
-// @version 0.1.3
+// @version 0.1.4
 // @author Ry0x7
 // @permissions discord http
 
 "use strict";
 
-const PLUGIN_VERSION = "forum-brain 0.1.3";
+const PLUGIN_VERSION = "forum-brain 0.1.4";
 const LAST_KEY = "lastExport:";
 const FORUM_TYPES = [15, 16]; // GUILD_FORUM, GUILD_MEDIA
 const THREAD_TYPES = [11, 12]; // public thread, private thread
@@ -77,9 +77,27 @@ function runBackground(fn) {
     });
 }
 
+function sleepMs(ms) {
+  // Some builds lack phoenix.sleep; pacing is best-effort, never fatal.
+  if (typeof phoenix.sleep === "function") return phoenix.sleep(ms);
+  return Promise.resolve();
+}
+
 function pace() {
   const ms = Math.max(50, Math.min(2000, Math.round(settings.requestDelayMs)));
-  return phoenix.sleep(ms);
+  return sleepMs(ms);
+}
+
+async function safeJson(res) {
+  // res.json() may be missing, throw sync, or return a plain value
+  // instead of a promise depending on the build. Normalize all of it.
+  if (!res || typeof res.json !== "function") return null;
+  try {
+    const value = res.json();
+    return value && typeof value.then === "function" ? await value : value;
+  } catch (err) {
+    return null;
+  }
 }
 
 class ApiError extends Error {
@@ -95,26 +113,27 @@ async function apiGet(path, opts) {
   let rateLimited = 0;
   for (;;) {
     if (ABORT) throw new Error("export aborted");
-    const res = await phoenix.discord.get(path);
+    let res;
+    try {
+      res = await phoenix.discord.get(path);
+    } catch (err) {
+      throw new Error("discord.get " + path + ": " + ((err && err.message) || err));
+    }
     if (res.status === 429) {
       rateLimited += 1;
       if (rateLimited > 5) throw new ApiError(429, path);
       let waitMs = 1000;
-      try {
-        const body = await res.json();
-        if (body && typeof body.retry_after === "number") {
-          waitMs = Math.min(60000, Math.max(100, body.retry_after * 1000 + 100));
-        }
-      } catch (err) {
-        // not JSON; keep the default wait
+      const body = await safeJson(res);
+      if (body && typeof body.retry_after === "number") {
+        waitMs = Math.min(60000, Math.max(100, body.retry_after * 1000 + 100));
       }
       plog("rate limited on " + path + ", waiting " + waitMs + " ms");
-      await phoenix.sleep(waitMs);
+      await sleepMs(waitMs);
       continue;
     }
     if (res.status >= 200 && res.status < 300) {
       await pace();
-      return res.json();
+      return safeJson(res);
     }
     if (tolerate.indexOf(res.status) !== -1) {
       await pace();
@@ -302,6 +321,9 @@ class ReceiverError extends Error {
 }
 
 async function deliverDoc(doc) {
+  if (typeof phoenix.fetch !== "function") {
+    throw new ReceiverError("receiver unreachable: phoenix.fetch unavailable on this build");
+  }
   let res;
   try {
     res = await phoenix.fetch(receiverUrl() + "/thread", {
@@ -316,8 +338,18 @@ async function deliverDoc(doc) {
 }
 
 async function testReceiver() {
-  const res = await phoenix.fetch(receiverUrl() + "/health");
-  const body = await res.json().catch(() => null);
+  if (typeof phoenix.fetch !== "function") {
+    phoenix.ui.toast("phoenix.fetch unavailable on this build");
+    return;
+  }
+  let res;
+  try {
+    res = await phoenix.fetch(receiverUrl() + "/health");
+  } catch (err) {
+    phoenix.ui.toast("Receiver not reachable at " + receiverUrl());
+    return;
+  }
+  const body = await safeJson(res);
   if (res.status >= 200 && res.status < 300 && body && body.ok) {
     phoenix.ui.toast("Receiver is up at " + receiverUrl());
   } else {
@@ -566,9 +598,10 @@ async function resolveChannelContext(channelId) {
   // Returns { channel } where channel is the forum channel to export,
   // or { error } explaining why not.
   const ch = await apiGet("/channels/" + channelId);
+  if (!ch) return { error: "Could not read that channel (empty response)." };
   if (THREAD_TYPES.indexOf(ch.type) !== -1 && ch.parent_id) {
     const parent = await apiGet("/channels/" + ch.parent_id);
-    if (FORUM_TYPES.indexOf(parent.type) === -1) {
+    if (!parent || FORUM_TYPES.indexOf(parent.type) === -1) {
       return { error: "This thread does not live in a forum channel." };
     }
     return { channel: parent };
@@ -582,11 +615,12 @@ async function resolveChannelContext(channelId) {
 async function resolveThreadContext(channelId) {
   // Returns { guild, channel, thread } for a forum thread channel id.
   const thread = await apiGet("/channels/" + channelId);
+  if (!thread) return { error: "Could not read that channel (empty response)." };
   if (THREAD_TYPES.indexOf(thread.type) === -1) {
     return { error: "This message is not in a thread." };
   }
   const parent = await apiGet("/channels/" + thread.parent_id);
-  if (FORUM_TYPES.indexOf(parent.type) === -1) {
+  if (!parent || FORUM_TYPES.indexOf(parent.type) === -1) {
     return { error: "This thread does not live in a forum channel." };
   }
   const guild = await apiGet("/guilds/" + thread.guild_id);
@@ -623,7 +657,7 @@ phoenix.commands.register({
       } catch (err) {
         if (err && err.isReceiver) {
           ctx.reply(
-            "Stopped: receiver unreachable. " + statsLine(stats) +
+            "Stopped: " + err.message + ". " + statsLine(stats) +
               " Start the receiver and run again; already-exported threads are skipped."
           );
           return;
@@ -659,7 +693,7 @@ phoenix.commands.register({
       } catch (err) {
         if (err && err.isReceiver) {
           ctx.reply(
-            "Stopped: receiver unreachable. " + statsLine(stats) +
+            "Stopped: " + err.message + ". " + statsLine(stats) +
               " Start the receiver and run again; already-exported threads are skipped."
           );
           return;
@@ -793,7 +827,7 @@ if (typeof phoenix.ui.addMenuAction === "function") {
           } catch (err) {
             if (err && err.isReceiver) {
               say(
-                "Stopped: receiver unreachable. " + statsLine(stats) +
+                "Stopped: " + err.message + ". " + statsLine(stats) +
                   " Start the receiver and run again; already-exported threads are skipped."
               );
               return;
@@ -818,4 +852,4 @@ phoenix.onUnload(() => {
   RUNNING = false;
 });
 
-plog("forum-brain 0.1.3 loaded");
+plog("forum-brain 0.1.4 loaded");
