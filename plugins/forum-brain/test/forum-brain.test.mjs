@@ -170,6 +170,7 @@ function loadPlugin() {
   const sleeps = [];
   const registered = [];
   const actions = [];
+  const menuActions = [];
   const state = { rateLimitOnce: new Map(), fetchThrows: false };
   const settingsValues = {};
 
@@ -191,6 +192,7 @@ function loadPlugin() {
     commands: { register: (o) => registered.push(o) },
     ui: {
       addMessageAction: (o) => actions.push(o),
+      addMenuAction: (o) => menuActions.push(o),
       toast: (t) => toasts.push(t),
       copy: (t) => copies.push(t),
       notify: () => {},
@@ -220,7 +222,7 @@ function loadPlugin() {
   };
 
   vm.runInNewContext(source, { phoenix: mockPhoenix }, { filename: "forum-brain.js" });
-  return { mockPhoenix, storageMap, posts, replies, toasts, copies, sleeps, registered, actions, state, settingsValues };
+  return { mockPhoenix, storageMap, posts, replies, toasts, copies, sleeps, registered, actions, menuActions, state, settingsValues };
 }
 
 function makeCtx(env, channelId) {
@@ -266,7 +268,7 @@ test("export-forum exports every thread with hydrated, AI-readable markdown", as
   assert.match(md, /^message_count: 3$/m);
   assert.match(md, /^participants: \["Sika", "carl-bot \(bot\)", "chryypt"\]$/m);
   assert.match(md, /^tags: \["solved"\]$/m);
-  assert.match(md, /^exported_by: "forum-brain 0\.1\.2"$/m);
+  assert.match(md, /^exported_by: "forum-brain 0\.1\.3"$/m);
   assert.match(md, /^# Fixing the flux capacitor noise$/m);
   assert.match(md, /\*\*Sika\*\* · 2026-12-01T10:00:00\.000\+00:00 · edited/);
   assert.match(md, /Ping @Sika in #hardware-help for role @mod/);
@@ -400,4 +402,38 @@ test("receiver saves files, blocks traversal, and reports health", async () => {
   assert.equal(sanitizeSegments("../x"), null);
   assert.equal(sanitizeSegments("a/..\\/b"), null);
   assert.deepEqual(sanitizeSegments("g/c/f.md"), ["g", "c", "f.md"]);
+});
+
+function menuAction(env) {
+  const a = env.menuActions.find((o) => o.label === "Export forum to brain");
+  assert.ok(a, "channel menu action is registered");
+  return a;
+}
+
+test("right-clicking a forum channel exports every thread in it", async () => {
+  const env = loadPlugin();
+  const action = menuAction(env);
+  assert.equal(action.target, "channel");
+  const replies = [];
+  action.onPress({ channelId: "555", reply: (t) => replies.push(t) });
+  await pollUntil(() => env.posts.length === 2, 2000);
+  assert.ok(
+    replies.some((r) => r.includes("2 threads") && r.includes("Exported 2")),
+    replies.join(" | ")
+  );
+});
+
+test("right-clicking a thread exports its parent forum", async () => {
+  const env = loadPlugin();
+  menuAction(env).onPress({ channelId: "777", reply: () => {} });
+  await pollUntil(() => env.posts.length === 2, 2000);
+});
+
+test("right-clicking a text channel explains it is not a forum", async () => {
+  const env = loadPlugin();
+  const replies = [];
+  menuAction(env).onPress({ channelId: "600", reply: (t) => replies.push(t) });
+  await pollUntil(() => replies.length > 0, 2000);
+  assert.match(replies.join(" | "), /forum/);
+  assert.equal(env.posts.length, 0);
 });
