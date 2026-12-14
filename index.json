@@ -1,0 +1,12 @@
+[
+  {
+    "name": "forum-brain",
+    "description": "Export Discord forum threads as AI-readable Markdown into your brain system via a local receiver",
+    "url": "plugins/forum-brain/plugin/forum-brain.js"
+  },
+  {
+    "name": "thread-favorites",
+    "description": "Favorite channels and see all their threads on one dedicated page",
+    "url": "plugins/thread-favorites/plugin/thread-favorites.js"
+  }
+]

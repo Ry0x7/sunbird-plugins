@@ -1,3 +1,67 @@
 # sunbird-plugins
 
-A small library of Sunbird plugins for Discord Phoenix. Implementation lands on a feature branch and merges after review.
+A small library of [Sunbird](https://github.com/sunbird-tools/sunbird) plugins for Discord
+Phoenix, by [Ry0x7](https://github.com/Ry0x7). Each plugin is a single JavaScript file with
+no build step. This library supersedes the standalone `sunbird-forum-brain` and
+`sunbird-thread-favorites` repos, which are being retired (pointer READMEs, then archived).
+
+## Plugins
+
+| Plugin | What it does | Docs |
+|---|---|---|
+| **forum-brain** | Exports Discord forum threads as AI-readable Markdown (YAML frontmatter, hydrated mentions, chronological transcript) to a tiny local receiver that writes files for your brain system. Triggers: `/export-forum`, `/export-guild`, `/export-all`, plus a message action. | [plugins/forum-brain](plugins/forum-brain/README.md) |
+| **thread-favorites** | Favorite channels from the right-click menu and see all their threads on one dedicated page, newest first, refreshing live. | [plugins/thread-favorites](plugins/thread-favorites/README.md) |
+
+## Install
+
+Add this repository index in Discord Phoenix (Settings -> Sunbird -> Plugins ->
+Repositories -> + URL):
+
+```
+https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/index.json
+```
+
+Then install either plugin from the list. Or install a file directly with **+ URL**:
+
+- forum-brain: `https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/plugins/forum-brain/plugin/forum-brain.js`
+- thread-favorites: `https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/plugins/thread-favorites/plugin/thread-favorites.js`
+
+forum-brain also needs its local receiver running (Node 18+, zero dependencies), see its
+README for the one command.
+
+## Layout
+
+```
+index.json                          library index Sunbird reads
+plugins/
+  forum-brain/
+    plugin/forum-brain.js           the plugin (single file, permissions: discord http)
+    receiver/brain-receiver.mjs     localhost file writer it POSTs exports to
+    test/                           mocked-phoenix flow tests + header regression test
+  thread-favorites/
+    plugin/thread-favorites.js      the plugin (single file, permissions: discord gateway)
+    test/                           registration, page, fallback and header tests
+test/index.test.mjs                 validates the library index and both headers
+```
+
+## Development
+
+```bash
+node --test
+```
+
+Tests run every plugin in a mocked `phoenix` sandbox against fixture Discord REST data, so
+no live Discord session is needed. Known gotcha, now covered by regression tests: Sunbird
+splits `@permissions` on whitespace, so `discord,http` is read as one unknown token and the
+installer refuses the plugin. Always write permissions space-separated.
+
+## Support
+
+If these save you time, you can support the work here:
+
+- [GitHub Sponsors](https://github.com/sponsors/Ry0x7)
+- [Ko-fi](https://ko-fi.com/ry0x7)
+
+## License
+
+[MIT](LICENSE)

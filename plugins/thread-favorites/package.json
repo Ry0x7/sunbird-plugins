@@ -1,0 +1,9 @@
+{
+  "name": "thread-favorites",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sunbird plugin that favorites channels and shows all their threads on one page",
+  "scripts": {
+    "test": "node --test test/*.test.cjs"
+  }
+}
