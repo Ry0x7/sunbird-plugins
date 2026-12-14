@@ -151,16 +151,16 @@ function parseRoute(full) {
   return { pathname, params };
 }
 
-function makeRes(status, body) {
+function makeRes(status, body, sync) {
   return {
     status,
     ok: status >= 200 && status < 300,
-    async json() { return body; },
+    json: sync ? () => body : async () => body,
     async text() { return JSON.stringify(body); },
   };
 }
 
-function loadPlugin() {
+function loadPlugin(overrides = {}) {
   const source = readFileSync(PLUGIN_PATH, "utf8");
   const storageMap = new Map();
   const posts = [];
@@ -171,12 +171,13 @@ function loadPlugin() {
   const registered = [];
   const actions = [];
   const menuActions = [];
-  const state = { rateLimitOnce: new Map(), fetchThrows: false };
+  const state = { rateLimitOnce: new Map(), fetchThrows: false, syncJson: false, schema: null };
   const settingsValues = {};
 
   const mockPhoenix = {
     settings: {
       define(schema) {
+        state.schema = schema;
         for (const [key, spec] of Object.entries(schema)) {
           if ("default" in spec) settingsValues[key] = spec.default;
         }
@@ -203,23 +204,27 @@ function loadPlugin() {
         if (state.rateLimitOnce.has(pathname)) {
           const retryAfter = state.rateLimitOnce.get(pathname);
           state.rateLimitOnce.delete(pathname);
-          return makeRes(429, { retry_after: retryAfter, global: false });
+          return makeRes(429, { retry_after: retryAfter, global: false }, state.syncJson);
         }
         const out = route(pathname, params);
-        if (out && out.__status !== undefined) return makeRes(out.__status, out.body ?? {});
-        if (out === undefined) return makeRes(404, {});
-        return makeRes(200, out);
+        if (out && out.__status !== undefined) return makeRes(out.__status, out.body ?? {}, state.syncJson);
+        if (out === undefined) return makeRes(404, {}, state.syncJson);
+        return makeRes(200, out, state.syncJson);
       },
     },
     async fetch(url, init) {
       if (state.fetchThrows) throw new Error("connect ECONNREFUSED");
       posts.push({ url, body: init && init.body });
-      return makeRes(200, { ok: true, wrote: "x" });
+      return makeRes(200, { ok: true, wrote: "x" }, state.syncJson);
     },
     async sleep(ms) { sleeps.push(ms); },
     log: () => {},
     onUnload: () => {},
   };
+
+  if (overrides.omitSleep) delete mockPhoenix.sleep;
+  if (overrides.omitFetch) delete mockPhoenix.fetch;
+  if (overrides.syncJson) state.syncJson = true;
 
   vm.runInNewContext(source, { phoenix: mockPhoenix }, { filename: "forum-brain.js" });
   return { mockPhoenix, storageMap, posts, replies, toasts, copies, sleeps, registered, actions, menuActions, state, settingsValues };
@@ -268,7 +273,7 @@ test("export-forum exports every thread with hydrated, AI-readable markdown", as
   assert.match(md, /^message_count: 3$/m);
   assert.match(md, /^participants: \["Sika", "carl-bot \(bot\)", "chryypt"\]$/m);
   assert.match(md, /^tags: \["solved"\]$/m);
-  assert.match(md, /^exported_by: "forum-brain 0\.1\.3"$/m);
+  assert.match(md, /^exported_by: "forum-brain 0\.1\.4"$/m);
   assert.match(md, /^# Fixing the flux capacitor noise$/m);
   assert.match(md, /\*\*Sika\*\* · 2026-12-01T10:00:00\.000\+00:00 · edited/);
   assert.match(md, /Ping @Sika in #hardware-help for role @mod/);
@@ -436,4 +441,33 @@ test("right-clicking a text channel explains it is not a forum", async () => {
   await pollUntil(() => replies.length > 0, 2000);
   assert.match(replies.join(" | "), /forum/);
   assert.equal(env.posts.length, 0);
+});
+
+// ------------------------------------------------------- GPUI build guards
+// The GPUI build lacks some phoenix members (phoenix.log already bit us).
+// These pin the degraded-but-working behavior for each missing member.
+
+test("export works when phoenix.sleep is missing (GPUI build)", async () => {
+  const env = loadPlugin({ omitSleep: true });
+  const cmd = env.registered.find((c) => c.name === "export-forum");
+  await cmd.execute({}, makeCtx(env, "555"));
+  await pollUntil(() => env.posts.length >= 2, 3000);
+  assert.equal(env.posts.length, 2);
+  assert.equal(env.sleeps.length, 0);
+});
+
+test("bulk export names phoenix.fetch when it is missing", async () => {
+  const env = loadPlugin({ omitFetch: true });
+  const cmd = env.registered.find((c) => c.name === "export-forum");
+  await cmd.execute({}, makeCtx(env, "555"));
+  await pollUntil(() => env.replies.some((r) => r.includes("Stopped")), 3000);
+  assert.equal(env.posts.length, 0);
+  assert.ok(env.replies.some((r) => r.includes("phoenix.fetch unavailable")));
+});
+
+test("test receiver button works when res.json() returns a sync value", async () => {
+  const env = loadPlugin({ syncJson: true });
+  env.state.schema.testReceiver.onPress();
+  await pollUntil(() => env.toasts.length >= 1, 3000);
+  assert.ok(env.toasts.some((t) => t.includes("Receiver is up")));
 });
