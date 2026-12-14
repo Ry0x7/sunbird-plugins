@@ -35,7 +35,7 @@ function load(overrides) {
     removed: [],
   };
   const storage = new Map();
-  const settings = { maxThreads: 25, showArchived: true };
+  const settings = {};
   const now = new Date().toISOString();
   const threads = [
     {
@@ -68,7 +68,14 @@ function load(overrides) {
   }
 
   const phoenix = {
-    settings: { define: () => settings },
+    settings: {
+      define: (schema) => {
+        for (const key of Object.keys(schema)) {
+          if ("default" in schema[key]) settings[key] = schema[key].default;
+        }
+        return settings;
+      },
+    },
     storage: {
       get: (key) => storage.get(key),
       set: (key, value) => storage.set(key, value),
@@ -196,7 +203,7 @@ test("favoriting persists the channel and the page lists its active threads", as
   assert.equal(app.calls.urls[app.calls.urls.length - 1], "discord://discord.com/channels/g1/t1");
 });
 
-test("archived threads are included by default and can be turned off", async () => {
+test("archived threads are opt-in", async () => {
   const archivedThread = {
     id: "t3",
     name: "closed-ticket",
@@ -214,19 +221,14 @@ test("archived threads are included by default and can be turned off", async () 
   await app.calls.headerButtons[0].onPress();
   await settle();
 
-  assert.ok(app.calls.paths.some((entry) => entry.includes("archived")), "archived fetched by default");
-  assert.ok(JSON.stringify(app.calls.pages[app.calls.pages.length - 1].sections).includes("closed-ticket"));
+  assert.ok(!app.calls.paths.some((entry) => entry.includes("archived")), "archived not fetched by default");
 
-  app.settings.showArchived = false;
+  app.settings.showArchived = true;
   await app.calls.headerButtons[0].onPress();
   await settle();
 
-  const rendered = JSON.stringify(app.calls.pages[app.calls.pages.length - 1].sections);
-  assert.ok(!rendered.includes("closed-ticket"), "turning the setting off hides archived threads");
-});
-
-test("showArchived defaults to on in the plugin settings", () => {
-  assert.match(CODE, /showArchived: \{[\s\S]*?default: true/);
+  assert.ok(app.calls.paths.some((entry) => entry.includes("archived")));
+  assert.ok(JSON.stringify(app.calls.pages[app.calls.pages.length - 1].sections).includes("closed-ticket"));
 });
 
 test("remove action unfavorites the channel", async () => {
@@ -410,7 +412,6 @@ test("cache threads merge in when REST lists are readable but empty", async () =
 
 test("without a stores surface the denied state is unchanged", async () => {
   const app = load({ remove: REST_REFUSED });
-  app.settings.showArchived = false;
   favoriteChannel(app);
   await settle();
   await app.calls.headerButtons[0].onPress();
