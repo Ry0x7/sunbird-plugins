@@ -471,3 +471,72 @@ test("test receiver button works when res.json() returns a sync value", async ()
   await pollUntil(() => env.toasts.length >= 1, 3000);
   assert.ok(env.toasts.some((t) => t.includes("Receiver is up")));
 });
+
+// ------------------------------------------------------- Chryypt-OS loopback sync
+
+test("export-forum pushes loopback snapshots to Chryypt-OS alongside local export without user ids", async () => {
+  const env = loadPlugin();
+  env.settingsValues.chryyptUrl = "http://127.0.0.1:3773/api/channels/thread-watcher/assist";
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+
+  const receiverPosts = env.posts.filter((p) => p.url === "http://127.0.0.1:8787/thread");
+  const syncPosts = env.posts.filter((p) => p.url === "http://127.0.0.1:3773/api/channels/forum-brain/sync");
+  assert.equal(receiverPosts.length, 2, "local receiver still gets both threads");
+  assert.equal(syncPosts.length, 2, "Chryypt-OS gets both thread snapshots");
+
+  const snap = syncPosts.find((p) => p.body.thread.id === "777").body;
+  assert.equal(snap.event, "forum_thread_snapshot");
+  assert.equal(snap.plugin, "forum-brain");
+  assert.equal(snap.thread.name, "Fixing the flux capacitor noise");
+  assert.equal(snap.thread.url, "https://discord.com/channels/99/777");
+  assert.deepEqual(snap.thread.tags, ["solved"]);
+  assert.equal(snap.channel.id, "555");
+  assert.equal(snap.channel.name, "hardware-help");
+  assert.equal(snap.channel.type, "forum");
+  assert.equal(snap.guild.name, "Nine Labs");
+  assert.equal(snap.messages.length, 3);
+  assert.match(snap.messages[2].content, /Ping @Sika in #hardware-help for role @mod/);
+  assert.equal(snap.messages[0].attachments[0].filename, "coil.jpg");
+  assert.equal(snap.messages[2].embeds[0].title, "Coil docs");
+  assert.ok(!/author_id|owner_id|"700111"|"700222"|"700999"/.test(JSON.stringify(snap)), "no user ids in snapshot");
+});
+
+test("export-forum supports Chryypt-OS-only mode when receiverUrl is blank", async () => {
+  const env = loadPlugin();
+  env.settingsValues.receiverUrl = "";
+  env.settingsValues.chryyptUrl = "http://localhost:3773";
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+
+  assert.equal(env.posts.length, 2);
+  assert.ok(env.posts.every((p) => p.url === "http://localhost:3773/api/channels/forum-brain/sync"));
+  assert.equal(env.storageMap.get("lastExport:777"), "900");
+  assert.equal(env.storageMap.get("lastExport:888"), "870");
+});
+
+test("Chryypt-OS sync honors the off switch and ignores non-loopback hosts", async () => {
+  const off = loadPlugin();
+  off.settingsValues.chryyptUrl = "http://127.0.0.1:3773";
+  off.settingsValues.syncToChryypt = false;
+  await command(off, "export-forum").execute("", makeCtx(off, "555"));
+  assert.equal(off.posts.filter((p) => p.url.includes("forum-brain/sync")).length, 0);
+  assert.equal(off.posts.filter((p) => p.url.endsWith("/thread")).length, 2);
+
+  const remote = loadPlugin();
+  remote.settingsValues.chryyptUrl = "https://example.com:3773";
+  await command(remote, "export-forum").execute("", makeCtx(remote, "555"));
+  assert.equal(remote.posts.filter((p) => p.url.includes("example.com")).length, 0);
+  assert.equal(remote.posts.filter((p) => p.url.endsWith("/thread")).length, 2);
+});
+
+test("Chryypt-OS sync failure does not abort local receiver export", async () => {
+  const env = loadPlugin();
+  env.settingsValues.chryyptUrl = "http://127.0.0.1:3773";
+  const origFetch = env.mockPhoenix.fetch;
+  env.mockPhoenix.fetch = async (url, init) => {
+    if (url.includes("forum-brain/sync")) throw new Error("connect ECONNREFUSED");
+    return origFetch(url, init);
+  };
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.equal(env.posts.filter((p) => p.url.endsWith("/thread")).length, 2);
+  assert.ok(env.replies.some((r) => r.includes("Exported 2, skipped 0, failed 0")));
+});
