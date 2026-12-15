@@ -11,6 +11,7 @@ A [Sunbird](https://github.com/sunbird-tools/sunbird) plugin for Discord Phoenix
 - **Optional filters:** filter alerts by case-insensitive keywords (matched against thread title and starter text) and/or forum tag names or IDs.
 - **Reopened thread detection:** optionally alerts when an archived thread in a watched channel is unarchived, while ignoring routine renames and edits.
 - **Actionable notifications & quick jump:** shows a native Sunbird notification banner (`phoenix.ui.notify`) with thread title, author, channel, and tags — clicking it opens `discord://discord.com/channels/<guild>/<thread>` (falling back to clipboard copy when `openUrl` is unavailable), plus an optional toast.
+- **Joined-thread sync (optional):** keeps the local Chryypt-OS server up to date with the threads you have joined under watched channels, so your agent can read them on demand. See [Thread sync](#thread-sync).
 - **Optional webhook notifier:** configure an `http://` or `https://` Webhook URL to POST a compact JSON payload on every matched thread, with a **Test webhook** button in Settings.
 
 ## Install
@@ -32,7 +33,7 @@ Choose either install path:
 | --- | --- |
 | `discord` | Resolve channel/guild names, forum tags, thread parent channels, and thread author names. |
 | `gateway` | Listen to `threadCreate` and `threadUpdate` gateway events for watched channels. |
-| `http` | POST matched thread events to your optional Webhook URL (unused when Webhook URL is blank). |
+| `http` | POST matched thread events to your optional Webhook URL, and joined-thread snapshots to the loopback sync endpoint (unused when both are blank). |
 
 Permissions in the header are space-separated (`discord gateway http`).
 
@@ -48,6 +49,8 @@ Permissions in the header are space-separated (`discord gateway http`).
 | Show toast | on | Also show a brief Sunbird toast. |
 | Notification sound | off | Best-effort notification sound when supported by the Sunbird runtime (current Phoenix builds do not expose a JS sound API yet). |
 | Webhook URL | empty | Optional `http://` or `https://` endpoint to receive matched thread JSON POSTs. |
+| AI assist webhook URL | empty | Local Chryypt-OS assist endpoint, triggered only when you reply in a watched thread. Also decides where thread sync posts. |
+| Sync joined threads to Chryypt-OS | on | Send snapshots of threads you have joined under watched channels to the host of the AI assist webhook URL. Turn off to stop sending. |
 | Test webhook | button | Sends a `thread_watcher_test` JSON POST to verify your Webhook URL. |
 
 ## Webhook payload
@@ -74,6 +77,14 @@ When **Webhook URL** is set, each matched event sends a `POST` with `content-typ
 ```
 
 `event` is `"thread_create"`, `"thread_reopened"`, or `"thread_watcher_test"`.
+
+## Thread sync
+
+With an **AI assist webhook URL** on a loopback host (`127.0.0.1`, `localhost`, or `[::1]`), the plugin posts a snapshot of each thread you have joined under a watched channel to `/api/channels/thread-watcher/sync` on the same host. Non-loopback hosts are never synced. Threads you have not joined are never read or sent.
+
+When it syncs: on plugin start and every 5 minutes, on thread create/update and thread list sync for watched channels, and a few seconds after a message in a known thread (bursts are coalesced per thread). A thread is re-sent only when its newest message id, name, tags, or archived state changed, or every 30 minutes so a restarted server repopulates. A thread that was archived gets one final snapshot and is then left alone.
+
+Each snapshot carries the thread name, URL, tags, archived flag, last activity, and the last 50 messages (author display name, timestamp, content, attachment names and URLs, embed titles and descriptions). It never carries your Discord token or author and owner user ids; the token stays inside Sunbird. The Chryypt-OS server keeps snapshots in memory only: active threads for 24 hours since their last sync, archived threads for 3 days, at most 100 threads, and everything is gone when the server restarts.
 
 ## Development
 

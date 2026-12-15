@@ -15,6 +15,15 @@ const STALE_CREATE_MS = 5 * 60 * 1000;
 const RECENT_UNARCHIVE_MS = 2 * 60 * 1000;
 const POLL_INTERVAL_MS = 15 * 1000;
 const ASSIST_SCRAPE_LIMIT = 50;
+const SYNC_PATH = "/api/channels/thread-watcher/sync";
+const SYNC_LIMIT = 50;
+const SYNC_DEBOUNCE_MS = 3 * 1000;
+const SYNC_REFRESH_MS = 5 * 60 * 1000;
+const SYNC_RESEND_MS = 30 * 60 * 1000;
+const SYNC_MAX_BYTES = 900 * 1024;
+const JOINED_RECHECK_MS = 30 * 60 * 1000;
+const NOT_JOINED_RECHECK_MS = 10 * 60 * 1000;
+const MAX_JOIN_CHECKS = 25;
 
 const settings = phoenix.settings.define({
   watchedChannels: {
@@ -72,6 +81,12 @@ const settings = phoenix.settings.define({
     description: "Optional local webhook (e.g. Chryypt-OS) triggered ONLY when you reply in a thread under a watched channel. Scrapes recent messages for AI draft help.",
     default: "",
   },
+  syncThreads: {
+    type: "switch",
+    title: "Sync joined threads to Chryypt-OS",
+    description: "Needs the AI assist webhook URL on a loopback host. Sends the last 50 messages of threads you have joined under watched channels to the local server so your agent can read them. Turn off to stop sending.",
+    default: true,
+  },
   testWebhook: {
     type: "button",
     title: "Test webhook",
@@ -89,11 +104,15 @@ const seenAssistMessages = new Set();
 const threadArchivedState = new Map();
 const lastUnarchiveStamp = new Map();
 const baselinedChannels = new Set();
+const joinState = new Map();
+const syncState = new Map();
+const syncQueued = new Set();
 const removers = [];
 let unloaded = false;
 let pollingActive = false;
 let currentUserId = "";
 let currentUserPromise = null;
+let lastSyncRefresh = 0;
 
 // ---------------------------------------------------------------- helpers
 
@@ -452,7 +471,7 @@ async function setChannelWatched(channelId, shouldWatch, replyFn) {
     ids.push(targetId);
     setWatchedChannelIds(ids);
     say("Watching #" + targetName + " for new threads.");
-    runBackground(() => pollChannelThreads(targetId));
+    runBackground(() => pollChannelThreads(targetId, true));
   } else {
     if (!already) {
       say("Not watching #" + targetName + ".");
@@ -740,6 +759,7 @@ function onThreadCreate(payload) {
   capMap(threadArchivedState, MAX_TRACKED);
 
   if (!isWatchedId(info.parentId)) return;
+  trackThreadForSync(payload, info.id);
   if (isStaleCreate(info)) return;
   if (seenCreated.has(info.id)) return;
   seenCreated.add(info.id);
@@ -764,6 +784,7 @@ function onThreadUpdate(payload) {
   }
 
   if (!isWatchedId(info.parentId)) return;
+  trackThreadForSync(payload, info.id);
   if (!isReopenedTransition(info, prevArchived)) return;
 
   runBackground(() => handleMatchedThread(info, "thread_reopened"));
@@ -802,6 +823,8 @@ function onThreadListSync(payload) {
   for (const thread of threads) {
     processDiscoveredThread(thread, false);
   }
+  noteJoinedHints(root);
+  if (getSyncUrl() !== "") runBackground(() => syncThreads(threads));
 }
 
 function formatScrapedMessage(msg, ownerUserId) {
@@ -915,6 +938,136 @@ async function handleOwnerThreadReply(root) {
   });
 }
 
+// ---------------------------------------------------------------- thread sync
+
+function getSyncUrl() {
+  if (settings.syncThreads === false) return "";
+  const assistUrl = getAssistWebhookUrl();
+  const origin = assistUrl && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?=[\/?#]|$)/i.exec(assistUrl);
+  return origin ? origin[0] + SYNC_PATH : "";
+}
+
+function noteJoined(threadId, joined) {
+  joinState.set(threadId, { joined: joined, at: Date.now() });
+  capMap(joinState, MAX_TRACKED);
+}
+
+function noteJoinedHints(root) {
+  const members = root && Array.isArray(root.members) ? root.members : [];
+  for (const member of members) {
+    if (member && member.id) noteJoined(String(member.id), true);
+  }
+}
+
+function knownNotJoined(threadId) {
+  const known = joinState.get(threadId);
+  return Boolean(known && !known.joined && Date.now() - known.at < NOT_JOINED_RECHECK_MS);
+}
+
+async function isJoined(threadId, budget) {
+  const known = joinState.get(threadId);
+  const ttl = known && known.joined ? JOINED_RECHECK_MS : NOT_JOINED_RECHECK_MS;
+  if (known && Date.now() - known.at < ttl) return known.joined;
+  if (budget) {
+    if (budget.left <= 0) return Boolean(known && known.joined);
+    budget.left -= 1;
+  }
+  const member = await apiGet("/channels/" + threadId + "/thread-members/@me", [403, 404]);
+  noteJoined(threadId, Boolean(member));
+  return Boolean(member);
+}
+
+// Only threads the owner has joined are sent; the Discord token never leaves this plugin.
+async function syncThreadObject(ch, budget) {
+  if (unloaded || !ch || !ch.id || THREAD_TYPES.indexOf(ch.type) === -1 || !ch.parent_id) return;
+  const url = getSyncUrl();
+  if (!url) return;
+  const threadId = String(ch.id);
+  const parentId = String(ch.parent_id);
+  parentOfThread.set(threadId, parentId);
+  capMap(parentOfThread, MAX_TRACKED);
+  if (!isWatchedId(parentId)) return;
+  if (ch.member) noteJoined(threadId, true);
+  if (!(await isJoined(threadId, budget)) || unloaded) return;
+
+  const raw = await apiGet("/channels/" + threadId + "/messages?limit=" + SYNC_LIMIT, [403, 404]);
+  if (unloaded || !Array.isArray(raw)) return;
+  const list = raw.slice().reverse();
+  const meta = ch.thread_metadata || {};
+  const archived = meta.archived === true;
+  const name = String(ch.name || "untitled thread");
+  const appliedTags = Array.isArray(ch.applied_tags) ? ch.applied_tags.map((tag) => String(tag)) : [];
+  const newest = list.length > 0 ? String(list[list.length - 1].id || "") : "";
+  const key = [newest, archived, name, appliedTags.join(",")].join("|");
+  const prev = syncState.get(threadId);
+  if (prev && prev.key === key && (archived || Date.now() - prev.at < SYNC_RESEND_MS)) return;
+
+  const meId = await resolveCurrentUserId();
+  const guildId = String(ch.guild_id || "");
+  const channelMeta = await getChannelMeta(parentId, appliedTags.length > 0, guildId);
+  if (unloaded) return;
+  const resolvedGuildId = guildId || channelMeta.guildId || "";
+  const messages = list.map((msg) => {
+    const out = formatScrapedMessage(msg, meId);
+    delete out.author_id;
+    return out;
+  });
+  const payload = {
+    event: "thread_snapshot",
+    plugin: "thread-watcher",
+    version: VERSION,
+    thread: {
+      id: threadId,
+      name: name,
+      url: threadWebUrl(resolvedGuildId, threadId),
+      archived: archived,
+      tags: appliedTags.map((tagId) => channelMeta.tags[tagId]).filter(Boolean),
+      applied_tag_ids: appliedTags,
+      created_at: String(meta.create_timestamp || ""),
+      last_activity: messages.length > 0 ? messages[messages.length - 1].timestamp : String(meta.create_timestamp || ""),
+    },
+    channel: { id: parentId, name: channelMeta.name || parentId },
+    guild: { id: resolvedGuildId, name: channelMeta.guildName || "" },
+    messages: messages,
+    timestamp: new Date().toISOString(),
+  };
+  while (messages.length > 1 && JSON.stringify(payload).length > SYNC_MAX_BYTES) messages.shift();
+
+  if (await postWebhook(url, payload)) {
+    syncState.set(threadId, { key: key, at: Date.now() });
+    capMap(syncState, MAX_TRACKED);
+  }
+}
+
+function queueThreadSync(threadId) {
+  if (syncQueued.has(threadId) || knownNotJoined(threadId) || getSyncUrl() === "") return;
+  syncQueued.add(threadId);
+  runBackground(async () => {
+    try {
+      await sleepMs(SYNC_DEBOUNCE_MS);
+    } finally {
+      syncQueued.delete(threadId);
+    }
+    if (unloaded) return;
+    await syncThreadObject(await apiGet("/channels/" + threadId, [403, 404]));
+  });
+}
+
+function trackThreadForSync(payload, threadId) {
+  const root = payload && payload.d && typeof payload.d === "object" ? payload.d : payload;
+  const ch = root && (root.channel || root.thread || root);
+  if (ch && ch.member) noteJoined(threadId, true);
+  queueThreadSync(threadId);
+}
+
+async function syncThreads(threads) {
+  const budget = { left: MAX_JOIN_CHECKS };
+  for (const thread of threads) {
+    if (unloaded) return;
+    await syncThreadObject(thread, budget);
+  }
+}
+
 function onMessageCreate(payload) {
   if (unloaded || !payload || typeof payload !== "object") return;
   const root = payload.d && typeof payload.d === "object" ? payload.d : payload;
@@ -937,6 +1090,8 @@ function onMessageCreate(payload) {
     }
     return;
   }
+  const threadParent = parentOfThread.get(String(root.channel_id || ""));
+  if (threadParent && isWatchedId(threadParent)) queueThreadSync(String(root.channel_id));
   if (root.channel_id && root.author && root.author.id && !isWatchedId(root.channel_id) && getAssistWebhookUrl() !== "") {
     runBackground(() => handleOwnerThreadReply(root));
   }
@@ -1033,6 +1188,7 @@ async function fetchActiveThreadsForChannel(channelId, guildId) {
     const guildBody = await apiGet("/guilds/" + guildId + "/threads/active", [403, 404, 405]);
     if (guildBody && Array.isArray(guildBody.threads)) {
       remember(guildBody.threads);
+      noteJoinedHints(guildBody);
     }
   }
 
@@ -1041,7 +1197,7 @@ async function fetchActiveThreadsForChannel(channelId, guildId) {
   return Array.from(byId.values());
 }
 
-async function pollChannelThreads(channelId) {
+async function pollChannelThreads(channelId, syncDue) {
   if (unloaded || !channelId) return;
   const meta = await getChannelMeta(channelId, false, "");
   if (unloaded) return;
@@ -1052,13 +1208,16 @@ async function pollChannelThreads(channelId) {
   for (const thread of threads) {
     processDiscoveredThread(thread, isBaseline);
   }
+  if (syncDue) await syncThreads(threads);
 }
 
 async function pollWatchedChannels() {
   const watched = getAllWatchedIds();
+  const syncDue = Date.now() - lastSyncRefresh >= SYNC_REFRESH_MS;
+  if (syncDue) lastSyncRefresh = Date.now();
   for (const channelId of watched) {
     if (unloaded) return;
-    await pollChannelThreads(channelId);
+    await pollChannelThreads(channelId, syncDue);
   }
 }
 
@@ -1156,6 +1315,10 @@ if (typeof phoenix.onUnload === "function") {
     threadArchivedState.clear();
     lastUnarchiveStamp.clear();
     baselinedChannels.clear();
+    joinState.clear();
+    syncState.clear();
+    syncQueued.clear();
+    lastSyncRefresh = 0;
     currentUserId = "";
     currentUserPromise = null;
   });
