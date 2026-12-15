@@ -19,9 +19,13 @@ const EXPECTED = {
     url: "plugins/thread-favorites/plugin/thread-favorites.js",
     permissions: "discord gateway",
   },
+  "thread-watcher": {
+    url: "plugins/thread-watcher/plugin/thread-watcher.js",
+    permissions: "discord gateway http",
+  },
 };
 
-test("library index is a JSON array listing both plugins", () => {
+test("library index is a JSON array listing all plugins", () => {
   assert.ok(Array.isArray(index));
   const names = index.map((e) => e.name).sort();
   assert.deepEqual(names, Object.keys(EXPECTED).sort());

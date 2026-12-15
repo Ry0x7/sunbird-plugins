@@ -8,5 +8,10 @@
     "name": "thread-favorites",
     "description": "Favorite channels and see all their threads on one dedicated page",
     "url": "plugins/thread-favorites/plugin/thread-favorites.js"
+  },
+  {
+    "name": "thread-watcher",
+    "description": "Watch channels and forums for new or reopened threads with click-to-jump notifications and optional webhook alerts",
+    "url": "plugins/thread-watcher/plugin/thread-watcher.js"
   }
 ]

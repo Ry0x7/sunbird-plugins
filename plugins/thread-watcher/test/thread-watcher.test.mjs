@@ -1,0 +1,508 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const SOURCE = readFileSync(new URL("../plugin/thread-watcher.js", import.meta.url), "utf8");
+
+function tick() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+async function settle(times = 10) {
+  for (let i = 0; i < times; i += 1) await tick();
+}
+
+function load(overrides = {}) {
+  const calls = {
+    menuActions: [],
+    commands: [],
+    events: [],
+    paths: [],
+    notifications: [],
+    toasts: [],
+    sounds: [],
+    urls: [],
+    copied: [],
+    fetches: [],
+    logs: [],
+    removed: [],
+    schema: null,
+    unload: null,
+  };
+  const storage = new Map();
+  const settings = {};
+  const responses = {
+    "/channels/555": {
+      id: "555",
+      type: 15,
+      name: "hardware-help",
+      guild_id: "99",
+      available_tags: [
+        { id: "tag-bug", name: "Bug" },
+        { id: "tag-urgent", name: "Urgent" },
+      ],
+    },
+    "/channels/777": {
+      id: "777",
+      type: 11,
+      name: "existing-thread",
+      parent_id: "555",
+      guild_id: "99",
+    },
+    "/guilds/99": { id: "99", name: "Nine Labs" },
+    "/users/u1": { id: "u1", username: "sika", global_name: "Sika" },
+  };
+  if (overrides.responses) Object.assign(responses, overrides.responses);
+
+  function reply(status, body) {
+    return {
+      status,
+      ok: status >= 200 && status < 300,
+      json: overrides.syncJson ? () => body : async () => body,
+    };
+  }
+
+  const phoenix = {
+    settings: {
+      define(schema) {
+        calls.schema = schema;
+        for (const [k, spec] of Object.entries(schema)) {
+          if ("default" in spec) settings[k] = spec.default;
+        }
+        return settings;
+      },
+    },
+    storage: {
+      get: (k) => storage.get(k),
+      set: (k, v) => storage.set(k, v),
+      delete: (k) => storage.delete(k),
+      keys: () => [...storage.keys()],
+    },
+    log: {
+      info: (...args) => calls.logs.push(args.join(" ")),
+    },
+    sleep: async () => {},
+    onUnload: (fn) => {
+      calls.unload = fn;
+    },
+    on: (signal, handler) => {
+      calls.events.push({ signal, handler });
+    },
+    gateway: {
+      threadCreate: { name: "threadCreate" },
+      threadUpdate: { name: "threadUpdate" },
+    },
+    commands: {
+      register: (cmd) => calls.commands.push(cmd),
+    },
+    discord: {
+      get: async (reqPath) => {
+        calls.paths.push(reqPath);
+        if (Object.prototype.hasOwnProperty.call(responses, reqPath)) {
+          return reply(200, responses[reqPath]);
+        }
+        return reply(404, null);
+      },
+    },
+    ui: {
+      toast: (msg) => calls.toasts.push(msg),
+      notify: (opts) => {
+        calls.notifications.push(opts);
+        return () => {};
+      },
+      openUrl: (url) => {
+        if (overrides.openUrlThrows) throw new Error("unsupported");
+        calls.urls.push(url);
+      },
+      copy: (text) => calls.copied.push(text),
+      playSound: (name) => calls.sounds.push(name),
+      addMenuAction: (opts) => {
+        calls.menuActions.push(opts);
+        return () => calls.removed.push(opts.label);
+      },
+    },
+    fetch: async (url, init) => {
+      if (overrides.fetchThrows) throw new Error("connect ECONNREFUSED");
+      calls.fetches.push({ url, init });
+      return reply(overrides.fetchStatus ?? 200, { ok: true });
+    },
+  };
+
+  if (overrides.omitOpenUrl) delete phoenix.ui.openUrl;
+  if (overrides.omitFetch) delete phoenix.fetch;
+
+  vm.runInNewContext(SOURCE, { phoenix }, { filename: "thread-watcher.js" });
+
+  function emit(eventName, payload) {
+    for (const entry of calls.events) {
+      if (entry.signal.name === eventName) entry.handler(payload);
+    }
+  }
+
+  return { calls, settings, storage, phoenix, emit };
+}
+
+test("registers settings, menu actions, /watch-channel command, and thread gateway events", () => {
+  const app = load();
+  for (const key of [
+    "watchedChannels",
+    "keywordFilters",
+    "tagFilters",
+    "notifyUnarchived",
+    "desktopNotify",
+    "showToast",
+    "notifySound",
+    "webhookUrl",
+    "testWebhook",
+  ]) {
+    assert.ok(key in app.calls.schema, "missing setting: " + key);
+  }
+  assert.equal(app.calls.menuActions.length, 2);
+  assert.equal(app.calls.commands.length, 1);
+  assert.equal(app.calls.commands[0].name, "watch-channel");
+  const listened = app.calls.events.map((e) => e.signal.name).sort();
+  assert.deepEqual(listened, ["threadCreate", "threadUpdate"]);
+});
+
+test("right-clicking a channel or thread toggles watchedChannels and resolves parent", async () => {
+  const app = load();
+  const watchAction = app.calls.menuActions.find((a) => a.label === "Watch channel for threads");
+  const stopAction = app.calls.menuActions.find((a) => a.label === "Stop watching channel");
+
+  assert.equal(watchAction.visible({ channelId: "777" }), true);
+  watchAction.onPress({ channelId: "777" });
+  await settle();
+
+  assert.equal(app.settings.watchedChannels, "555");
+  assert.equal(stopAction.visible({ channelId: "777" }), true);
+  assert.equal(watchAction.visible({ channelId: "555" }), false);
+
+  stopAction.onPress({ channelId: "777" });
+  await settle();
+  assert.equal(app.settings.watchedChannels, "");
+});
+
+test("/watch-channel toggles the current channel", async () => {
+  const app = load();
+  const replies = [];
+  const cmd = app.calls.commands[0];
+
+  await cmd.execute([], { channelId: "555", reply: (t) => replies.push(t) });
+  assert.equal(app.settings.watchedChannels, "555");
+  assert.ok(replies[0].includes("Watching #hardware-help"));
+
+  await cmd.execute([], { channelId: "555", reply: (t) => replies.push(t) });
+  assert.equal(app.settings.watchedChannels, "");
+  assert.ok(replies[1].includes("Stopped watching #hardware-help"));
+});
+
+test("THREAD_CREATE on a watched channel notifies with click-to-jump and toast", async () => {
+  const app = load();
+  app.settings.watchedChannels = "<#555>, 999";
+  app.settings.notifySound = true;
+
+  app.emit("threadCreate", {
+    id: "t100",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Power supply buzzing",
+    owner_id: "u1",
+    newly_created: true,
+    applied_tags: ["tag-bug"],
+    thread_metadata: { archived: false, create_timestamp: new Date().toISOString() },
+  });
+  await settle();
+
+  assert.equal(app.calls.notifications.length, 1);
+  const note = app.calls.notifications[0];
+  assert.equal(note.title, "New thread in #hardware-help");
+  assert.ok(note.body.includes("Power supply buzzing"));
+  assert.ok(note.body.includes("Sika"));
+  assert.ok(note.body.includes("[Bug]"));
+
+  note.onPress();
+  assert.deepEqual(app.calls.urls, ["discord://discord.com/channels/99/t100"]);
+  assert.equal(app.calls.toasts.length, 1);
+  assert.equal(app.calls.sounds.length, 1);
+});
+
+test("click-to-jump falls back to clipboard when openUrl is unavailable", async () => {
+  const app = load({ omitOpenUrl: true });
+  app.settings.watchedChannels = "555";
+  app.settings.showToast = false;
+
+  app.emit("threadCreate", {
+    id: "t101",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Clipboard fallback",
+    owner_id: "u1",
+    newly_created: true,
+  });
+  await settle();
+
+  app.calls.notifications[0].onPress();
+  assert.deepEqual(app.calls.copied, ["discord://discord.com/channels/99/t101"]);
+  assert.ok(app.calls.toasts.some((t) => t.includes("Copied thread link")));
+});
+
+test("ignores unwatched channels, non-newly-created syncs, stale threads, and duplicates", async () => {
+  const app = load();
+  app.settings.watchedChannels = "555";
+
+  // Unwatched channel -> zero API calls
+  app.emit("threadCreate", {
+    id: "t-other",
+    parent_id: "888",
+    guild_id: "99",
+    name: "Unwatched",
+    newly_created: true,
+  });
+  // newly_created: false -> member sync, not creation
+  app.emit("threadCreate", {
+    id: "t-sync",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Existing private thread",
+    newly_created: false,
+  });
+  // Stale thread without newly_created flag
+  app.emit("threadCreate", {
+    id: "t-old",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Ancient thread",
+    thread_metadata: { create_timestamp: "2020-01-01T00:00:00.000Z" },
+  });
+  // Valid new thread delivered twice
+  const fresh = {
+    id: "t-dup",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Fresh once",
+    owner_id: "u1",
+    newly_created: true,
+  };
+  app.emit("threadCreate", fresh);
+  app.emit("threadCreate", fresh);
+  await settle();
+
+  assert.equal(app.calls.notifications.length, 1);
+  assert.ok(app.calls.notifications[0].body.includes("Fresh once"));
+  assert.ok(!app.calls.paths.includes("/channels/888"), "must not fetch metadata for unwatched channels");
+});
+
+test("keyword and forum tag filters restrict alerts (case-insensitive, ANDed)", async () => {
+  const app = load();
+  app.settings.watchedChannels = "555";
+  app.settings.keywordFilters = "capacitor, overheat";
+  app.settings.tagFilters = "urgent";
+
+  // Matches keyword only -> skipped
+  app.emit("threadCreate", {
+    id: "t-k-only",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Capacitor noise",
+    owner_id: "u1",
+    newly_created: true,
+    applied_tags: ["tag-bug"],
+  });
+  // Matches tag only -> skipped
+  app.emit("threadCreate", {
+    id: "t-t-only",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Routine question",
+    owner_id: "u1",
+    newly_created: true,
+    applied_tags: ["tag-urgent"],
+  });
+  // Matches both (keyword via starter message content + tag name) -> alerted
+  app.emit("threadCreate", {
+    id: "t-both",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Board issue",
+    owner_id: "u1",
+    newly_created: true,
+    applied_tags: ["tag-urgent"],
+    message: { content: "Seeing overheat on boot", author: { id: "u1", global_name: "Sika" } },
+  });
+  await settle();
+
+  assert.equal(app.calls.notifications.length, 1);
+  assert.ok(app.calls.notifications[0].body.includes("Board issue"));
+});
+
+test("THREAD_UPDATE alerts on reopened threads and ignores routine edits", async () => {
+  const app = load();
+  app.settings.watchedChannels = "555";
+
+  // Initial thread creation
+  app.emit("threadCreate", {
+    id: "t-reopen",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Ticket 42",
+    owner_id: "u1",
+    newly_created: true,
+    thread_metadata: { archived: false, create_timestamp: new Date().toISOString() },
+  });
+  await settle();
+  assert.equal(app.calls.notifications.length, 1);
+
+  // Rename while still active -> no alert
+  app.emit("threadUpdate", {
+    id: "t-reopen",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Ticket 42 (edited)",
+    owner_id: "u1",
+    thread_metadata: { archived: false },
+  });
+  // Archive -> no alert
+  app.emit("threadUpdate", {
+    id: "t-reopen",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Ticket 42 (edited)",
+    owner_id: "u1",
+    thread_metadata: { archived: true },
+  });
+  // Unarchive -> alert!
+  app.emit("threadUpdate", {
+    id: "t-reopen",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Ticket 42 (edited)",
+    owner_id: "u1",
+    thread_metadata: { archived: false, archive_timestamp: new Date().toISOString() },
+  });
+  await settle();
+
+  assert.equal(app.calls.notifications.length, 2);
+  assert.equal(app.calls.notifications[1].title, "Thread reopened in #hardware-help");
+
+  // Unarchiving a thread that was already archived before plugin start
+  const created = new Date(Date.now() - 3600_000).toISOString();
+  const reopenedNow = new Date().toISOString();
+  app.emit("threadUpdate", {
+    id: "t-prearchived",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Old ticket revived",
+    owner_id: "u1",
+    thread_metadata: { archived: false, create_timestamp: created, archive_timestamp: reopenedNow },
+  });
+  await settle();
+
+  assert.equal(app.calls.notifications.length, 3);
+  assert.ok(app.calls.notifications[2].body.includes("Old ticket revived"));
+
+  // Disabling notifyUnarchived suppresses reopen alerts
+  app.settings.notifyUnarchived = false;
+  app.emit("threadUpdate", {
+    id: "t-reopen",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Ticket 42",
+    thread_metadata: { archived: true },
+  });
+  app.emit("threadUpdate", {
+    id: "t-reopen",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Ticket 42",
+    thread_metadata: { archived: false },
+  });
+  await settle();
+  assert.equal(app.calls.notifications.length, 3);
+});
+
+test("posts compact JSON payload to configured webhook and supports test button", async () => {
+  const app = load();
+  app.settings.watchedChannels = "555";
+  app.settings.webhookUrl = "http://127.0.0.1:8790/chryypt/thread-event";
+
+  app.emit("threadCreate", {
+    id: "t200",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Chryypt alert",
+    owner_id: "u1",
+    newly_created: true,
+    applied_tags: ["tag-bug"],
+    thread_metadata: { create_timestamp: "2026-12-15T12:00:00.000Z" },
+  });
+  await settle();
+
+  assert.equal(app.calls.fetches.length, 1);
+  const req = app.calls.fetches[0];
+  assert.equal(req.url, "http://127.0.0.1:8790/chryypt/thread-event");
+  assert.equal(req.init.method, "POST");
+  assert.equal(req.init.body.event, "thread_create");
+  assert.equal(req.init.body.thread.id, "t200");
+  assert.equal(req.init.body.thread.url, "https://discord.com/channels/99/t200");
+  assert.equal(req.init.body.thread.deep_link, "discord://discord.com/channels/99/t200");
+  assert.deepEqual(req.init.body.thread.tags, ["Bug"]);
+  assert.equal(req.init.body.channel.name, "hardware-help");
+  assert.equal(req.init.body.guild.name, "Nine Labs");
+  assert.equal(req.init.body.author.name, "Sika");
+
+  app.calls.schema.testWebhook.onPress();
+  await settle();
+  assert.equal(app.calls.fetches.length, 2);
+  assert.equal(app.calls.fetches[1].init.body.event, "thread_watcher_test");
+  assert.ok(app.calls.toasts.some((t) => t.includes("Webhook test succeeded")));
+});
+
+test("rejects non-http(s) webhook URLs and survives unreachable webhook", async () => {
+  const badUrlApp = load();
+  badUrlApp.settings.watchedChannels = "555";
+  badUrlApp.settings.webhookUrl = "file:///etc/passwd";
+  badUrlApp.emit("threadCreate", {
+    id: "t300",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Bad webhook test",
+    owner_id: "u1",
+    newly_created: true,
+  });
+  await settle();
+  assert.equal(badUrlApp.calls.fetches.length, 0);
+  assert.equal(badUrlApp.calls.notifications.length, 1);
+
+  const downApp = load({ fetchThrows: true });
+  downApp.settings.watchedChannels = "555";
+  downApp.settings.webhookUrl = "http://127.0.0.1:8790/hook";
+  downApp.emit("threadCreate", {
+    id: "t301",
+    parent_id: "555",
+    guild_id: "99",
+    name: "Webhook down test",
+    owner_id: "u1",
+    newly_created: true,
+  });
+  await settle();
+  assert.equal(downApp.calls.notifications.length, 1);
+  assert.ok(downApp.calls.logs.some((l) => l.includes("webhook failed")));
+});
+
+test("unload removes menu actions and suppresses subsequent gateway alerts", async () => {
+  const app = load();
+  app.settings.watchedChannels = "555";
+  app.calls.unload();
+
+  assert.equal(app.calls.removed.length, 2);
+  app.emit("threadCreate", {
+    id: "t400",
+    parent_id: "555",
+    guild_id: "99",
+    name: "After unload",
+    newly_created: true,
+  });
+  await settle();
+  assert.equal(app.calls.notifications.length, 0);
+});

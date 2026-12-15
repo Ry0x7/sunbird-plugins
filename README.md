@@ -11,6 +11,7 @@ no build step. This library supersedes the standalone `sunbird-forum-brain` and
 |---|---|---|
 | **forum-brain** | Exports Discord forum threads as AI-readable Markdown (YAML frontmatter, hydrated mentions, chronological transcript) to a tiny local receiver that writes files for your brain system. Triggers: channel right-click menu, `/export-forum`, `/export-guild`, `/export-all`, plus a message action. | [plugins/forum-brain](plugins/forum-brain/README.md) |
 | **thread-favorites** | Favorite channels from the right-click menu and see all their threads on one dedicated page, newest first, refreshing live. | [plugins/thread-favorites](plugins/thread-favorites/README.md) |
+| **thread-watcher** | Watch channels and forums via gateway events for new or reopened threads, with keyword/tag filters, click-to-jump notifications, and optional webhook alerts. | [plugins/thread-watcher](plugins/thread-watcher/README.md) |
 
 ## Install
 
@@ -25,6 +26,7 @@ Then install either plugin from the list. Or install a file directly with **+ UR
 
 - forum-brain: `https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/plugins/forum-brain/plugin/forum-brain.js`
 - thread-favorites: `https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/plugins/thread-favorites/plugin/thread-favorites.js`
+- thread-watcher: `https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/plugins/thread-watcher/plugin/thread-watcher.js`
 
 forum-brain also needs its local receiver running (Node 18+, zero dependencies), see its
 README for the one command.
@@ -41,7 +43,10 @@ plugins/
   thread-favorites/
     plugin/thread-favorites.js      the plugin (single file, permissions: discord gateway)
     test/                           registration, page, fallback and header tests
-test/index.test.mjs                 validates the library index and both headers
+  thread-watcher/
+    plugin/thread-watcher.js        the plugin (single file, permissions: discord gateway http)
+    test/                           gateway event, filter, notification, webhook and header tests
+test/index.test.mjs                 validates the library index and all plugin headers
 ```
 
 ## Development
