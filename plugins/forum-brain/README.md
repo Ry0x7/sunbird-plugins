@@ -70,7 +70,9 @@ finish with an OS notification.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Receiver URL | `http://127.0.0.1:8787` | Where the receiver listens. |
+| Receiver URL | `http://127.0.0.1:8787` | Where the receiver listens. Leave blank to export only to Chryypt-OS. |
+| Chryypt-OS server URL | empty | Optional loopback Chryypt-OS server URL (e.g. `http://127.0.0.1:3773`). Exported threads are also pushed to `/api/channels/forum-brain/sync` so Nod can read them directly. Non-loopback hosts are ignored. |
+| Sync exported threads to Chryypt-OS | on | Push a snapshot (last 50 messages, no user IDs or tokens) of each exported thread to the loopback Chryypt-OS server. Turn off to stop sending. |
 | Include bot messages | on | Off skips bot/webhook messages entirely. |
 | Include reactions | on | Adds a compact `*reactions: ...*` line. |
 | Skip unchanged threads | on | Bulk runs skip threads with no new messages since the last export, so re-running a backfill only fetches what changed. Turn it off once to force a full re-export. |
@@ -157,8 +159,10 @@ rate-limit retry, the receiver-failure paths, and the real receiver over HTTP.
 ## Privacy
 
 Exports run as your Discord session, see only what you can see, and go over the wire only
-to `127.0.0.1`. The receiver binds to localhost by default and refuses paths that escape
-its root.
+to loopback hosts (`127.0.0.1`, `localhost`, `[::1]`). The receiver binds to localhost by
+default and refuses paths that escape its root. Chryypt-OS snapshots never include your
+Discord token or author/owner user IDs, and the server keeps them in memory only (24 h active,
+3 days archived, gone on restart).
 
 ## Support
 

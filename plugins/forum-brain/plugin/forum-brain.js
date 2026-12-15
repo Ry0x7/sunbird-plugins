@@ -9,6 +9,9 @@ const PLUGIN_VERSION = "forum-brain 0.1.5";
 const LAST_KEY = "lastExport:";
 const FORUM_TYPES = [15, 16]; // GUILD_FORUM, GUILD_MEDIA
 const THREAD_TYPES = [11, 12]; // public thread, private thread
+const CHRYYPT_SYNC_PATH = "/api/channels/forum-brain/sync";
+const CHRYYPT_SYNC_LIMIT = 50;
+const CHRYYPT_SYNC_MAX_BYTES = 900 * 1024;
 
 let ABORT = false;
 let RUNNING = false;
@@ -18,8 +21,20 @@ const settings = phoenix.settings.define({
   receiverUrl: {
     type: "text",
     title: "Receiver URL",
-    description: "Where the local brain receiver listens. Run receiver/brain-receiver.mjs first.",
+    description: "Where the local brain receiver listens. Run receiver/brain-receiver.mjs first. Leave blank to export only to Chryypt-OS.",
     default: "http://127.0.0.1:8787",
+  },
+  chryyptUrl: {
+    type: "text",
+    title: "Chryypt-OS server URL",
+    description: "Optional loopback Chryypt-OS server URL (e.g. http://127.0.0.1:3773). Exported forum threads are also pushed to /api/channels/forum-brain/sync so Nod can read them directly. Non-loopback hosts are ignored.",
+    default: "",
+  },
+  syncToChryypt: {
+    type: "switch",
+    title: "Sync exported threads to Chryypt-OS",
+    description: "Needs a loopback Chryypt-OS server URL. Pushes a snapshot (last 50 messages, no user IDs or tokens) of each exported forum thread alongside local export. Turn off to stop sending.",
+    default: true,
   },
   includeBots: {
     type: "switch",
@@ -309,6 +324,13 @@ function buildThreadDoc(input) {
   return {
     path: relPath,
     markdown: lines.join("\n"),
+    snapshot: buildChryyptSnapshot(input, rendered, {
+      title: title,
+      meta: meta,
+      tags: tags,
+      createdIso: createdIso,
+      lastIso: lastIso,
+    }),
     meta: {
       guild_id: guild.id,
       channel_id: channel.id,
@@ -319,10 +341,87 @@ function buildThreadDoc(input) {
   };
 }
 
+function buildChryyptSnapshot(input, rendered, info) {
+  const guild = input.guild;
+  const channel = input.channel;
+  const thread = input.thread;
+  const messages = rendered.slice(-CHRYYPT_SYNC_LIMIT).map((m) => ({
+    id: String(m.id || ""),
+    author: displayName(m.author),
+    is_owner: false,
+    timestamp: String(m.timestamp || ""),
+    content: hydrateContent(m.content, input.authors, input.channels, input.roles),
+    attachments: (m.attachments || []).slice(0, 10).map((a) => ({
+      filename: String((a && a.filename) || ""),
+      content_type: String((a && a.content_type) || ""),
+      url: String((a && a.url) || ""),
+    })),
+    embeds: (m.embeds || []).slice(0, 5).map((e) => ({
+      title: String((e && e.title) || ""),
+      description: String((e && e.description) || ""),
+    })),
+  }));
+  const payload = {
+    event: "forum_thread_snapshot",
+    plugin: "forum-brain",
+    version: PLUGIN_VERSION,
+    thread: {
+      id: String(thread.id),
+      name: info.title,
+      url: guild && guild.id ? "https://discord.com/channels/" + guild.id + "/" + thread.id : "",
+      archived: info.meta.archived === true,
+      tags: info.tags,
+      applied_tag_ids: Array.isArray(thread.applied_tags) ? thread.applied_tags.map(String) : [],
+      created_at: String(info.createdIso || ""),
+      last_activity: String(info.lastIso || ""),
+    },
+    channel: {
+      id: String(channel.id),
+      name: String(channel.name || channel.id),
+      type: channel.type === 16 ? "media" : "forum",
+    },
+    guild: {
+      id: String((guild && guild.id) || ""),
+      name: String((guild && guild.name) || ""),
+    },
+    messages: messages,
+    timestamp: new Date().toISOString(),
+  };
+  while (messages.length > 1 && JSON.stringify(payload).length > CHRYYPT_SYNC_MAX_BYTES) {
+    messages.shift();
+  }
+  return payload;
+}
+
 // ---------------------------------------------------------------- delivery
 
 function receiverUrl() {
   return String(settings.receiverUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
+}
+
+function getChryyptSyncUrl() {
+  if (settings.syncToChryypt === false) return "";
+  const raw = String(settings.chryyptUrl || "").trim();
+  const origin = raw && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?=[\/?#]|$)/i.exec(raw);
+  return origin ? origin[0] + CHRYYPT_SYNC_PATH : "";
+}
+
+async function syncToChryyptServer(snapshot, syncUrl) {
+  if (typeof phoenix.fetch !== "function") {
+    throw new ReceiverError("Chryypt-OS unreachable: phoenix.fetch unavailable on this build");
+  }
+  let res;
+  try {
+    res = await phoenix.fetch(syncUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: snapshot,
+    });
+  } catch (err) {
+    throw new ReceiverError("Chryypt-OS unreachable: " + ((err && err.message) || err));
+  }
+  if (res && res.status >= 200 && res.status < 300) return true;
+  throw new ReceiverError("Chryypt-OS answered " + (res ? res.status : "unknown"));
 }
 
 class ReceiverError extends Error {
@@ -633,18 +732,32 @@ async function exportThread(ctx) {
     roles: await getRoles(guild.id),
   });
 
+  const hasReceiver = String(settings.receiverUrl || "").trim() !== "";
+  const syncUrl = getChryyptSyncUrl();
   let delivered = false;
-  try {
-    await deliverDoc(doc);
-    delivered = true;
-  } catch (err) {
-    if (ctx.allowClipboard) {
-      phoenix.ui.copy(doc.markdown);
-      phoenix.ui.toast("Receiver offline. Copied \"" + thread.name + "\" to the clipboard.");
+  if (hasReceiver || !syncUrl) {
+    try {
+      await deliverDoc(doc);
       delivered = true;
-    } else {
-      throw err;
+    } catch (err) {
+      if (ctx.allowClipboard) {
+        phoenix.ui.copy(doc.markdown);
+        phoenix.ui.toast("Receiver offline. Copied \"" + thread.name + "\" to the clipboard.");
+        delivered = true;
+      } else {
+        throw err;
+      }
     }
+    if (syncUrl) {
+      try {
+        await syncToChryyptServer(doc.snapshot, syncUrl);
+      } catch (err) {
+        plog("Chryypt-OS sync failed for " + thread.id + ": " + ((err && err.message) || err));
+      }
+    }
+  } else {
+    await syncToChryyptServer(doc.snapshot, syncUrl);
+    delivered = true;
   }
   if (delivered) {
     phoenix.storage.set(LAST_KEY + thread.id, fetched.newestId || thread.id);
