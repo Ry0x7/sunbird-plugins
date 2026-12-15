@@ -12,6 +12,7 @@ const THREAD_TYPES = [11, 12];
 const MAX_TRACKED = 500;
 const STALE_CREATE_MS = 5 * 60 * 1000;
 const RECENT_UNARCHIVE_MS = 2 * 60 * 1000;
+const POLL_INTERVAL_MS = 15 * 1000;
 
 const settings = phoenix.settings.define({
   watchedChannels: {
@@ -78,8 +79,10 @@ const userCache = new Map();
 const seenCreated = new Set();
 const threadArchivedState = new Map();
 const lastUnarchiveStamp = new Map();
+const baselinedChannels = new Set();
 const removers = [];
 let unloaded = false;
+let pollingActive = false;
 
 // ---------------------------------------------------------------- helpers
 
@@ -405,11 +408,13 @@ async function setChannelWatched(channelId, shouldWatch, replyFn) {
     ids.push(targetId);
     setWatchedChannelIds(ids);
     say("Watching #" + targetName + " for new threads.");
+    runBackground(() => pollChannelThreads(targetId));
   } else {
     if (!already) {
       say("Not watching #" + targetName + ".");
       return;
     }
+    baselinedChannels.delete(targetId);
     setWatchedChannelIds(ids.filter((entry) => entry !== targetId));
     say("Stopped watching #" + targetName + ".");
   }
@@ -720,6 +725,202 @@ function onThreadUpdate(payload) {
   runBackground(() => handleMatchedThread(info, "thread_reopened"));
 }
 
+function processDiscoveredThread(rawThread, fromBaseline) {
+  if (unloaded) return;
+  const info = normalizeThreadPayload(rawThread);
+  if (!info) return;
+  parentOfThread.set(info.id, info.parentId);
+  capMap(parentOfThread, MAX_TRACKED);
+
+  const archivedNow = info.meta && typeof info.meta.archived === "boolean" ? info.meta.archived : false;
+  threadArchivedState.set(info.id, archivedNow);
+  capMap(threadArchivedState, MAX_TRACKED);
+
+  if (!isWatchedId(info.parentId)) return;
+  if (seenCreated.has(info.id)) return;
+  if (archivedNow) return;
+
+  if (fromBaseline || isStaleCreate(info)) {
+    seenCreated.add(info.id);
+    capSet(seenCreated, MAX_TRACKED);
+    return;
+  }
+
+  seenCreated.add(info.id);
+  capSet(seenCreated, MAX_TRACKED);
+  runBackground(() => handleMatchedThread(info, "thread_create"));
+}
+
+function onThreadListSync(payload) {
+  if (unloaded || !payload || typeof payload !== "object") return;
+  const root = payload.d && typeof payload.d === "object" ? payload.d : payload;
+  const threads = Array.isArray(root.threads) ? root.threads : [];
+  for (const thread of threads) {
+    processDiscoveredThread(thread, false);
+  }
+}
+
+function onMessageCreate(payload) {
+  if (unloaded || !payload || typeof payload !== "object") return;
+  const root = payload.d && typeof payload.d === "object" ? payload.d : payload;
+  if (root.thread && typeof root.thread === "object") {
+    processDiscoveredThread(Object.assign({}, root.thread, { message: root }), false);
+    return;
+  }
+  if (
+    root.type === 18 &&
+    isWatchedId(root.channel_id) &&
+    root.message_reference &&
+    root.message_reference.channel_id
+  ) {
+    const threadId = String(root.message_reference.channel_id);
+    if (!seenCreated.has(threadId)) {
+      runBackground(async () => {
+        const ch = await apiGet("/channels/" + threadId, [403, 404]);
+        if (ch && ch.id) processDiscoveredThread(ch, false);
+      });
+    }
+  }
+}
+
+function threadFromCacheRow(row) {
+  if (!row || row.id === undefined || row.id === null || row.id === "") return null;
+  const type = row.type;
+  if (type !== undefined && type !== null && THREAD_TYPES.indexOf(Number(type)) === -1) return null;
+  const parent =
+    row.parent_id !== undefined ? row.parent_id
+    : row.parentId !== undefined ? row.parentId
+    : row.parent !== undefined ? row.parent
+    : row.channel_id !== undefined ? row.channel_id
+    : row.channelId;
+  return {
+    id: String(row.id),
+    type: type !== undefined && type !== null ? Number(type) : 11,
+    name: String(row.name || "untitled thread"),
+    parent_id: parent !== undefined && parent !== null ? String(parent) : "",
+    guild_id:
+      row.guild_id !== undefined ? String(row.guild_id)
+      : row.guildId !== undefined ? String(row.guildId)
+      : "",
+    owner_id:
+      row.owner_id !== undefined ? String(row.owner_id)
+      : row.ownerId !== undefined ? String(row.ownerId)
+      : "",
+    thread_metadata: {
+      archived: Boolean(row.archived),
+      create_timestamp: row.create_timestamp || row.created_at || row.createdAt || "",
+      archive_timestamp: row.archive_timestamp || "",
+    },
+  };
+}
+
+async function listCachedThreads(channelId) {
+  const stores = phoenix.stores;
+  if (!stores || typeof stores.sql !== "function") return [];
+  let tables;
+  try {
+    tables = await stores.sql(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND (lower(name) LIKE ? OR lower(name) LIKE ?)",
+      "%thread%",
+      "%channel%"
+    );
+  } catch (err) {
+    return [];
+  }
+  if (!Array.isArray(tables)) return [];
+  const names = [];
+  for (const entry of tables) {
+    const name = entry && entry.name;
+    if (typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) names.push(name);
+  }
+  names.sort((a, b) => {
+    const at = a.toLowerCase().indexOf("thread") !== -1 ? 0 : 1;
+    const bt = b.toLowerCase().indexOf("thread") !== -1 ? 0 : 1;
+    return at - bt;
+  });
+  for (const table of names) {
+    let rows;
+    try {
+      rows = await stores.sql("SELECT * FROM " + table + " LIMIT 500");
+    } catch (err) {
+      continue;
+    }
+    if (!Array.isArray(rows)) continue;
+    const matched = [];
+    for (const row of rows) {
+      const thread = threadFromCacheRow(row);
+      if (thread && thread.parent_id === String(channelId)) matched.push(thread);
+    }
+    if (matched.length > 0) return matched;
+  }
+  return [];
+}
+
+async function fetchActiveThreadsForChannel(channelId, guildId) {
+  const byId = new Map();
+  const remember = (list) => {
+    for (const thread of list || []) {
+      if (thread && thread.id && String(thread.parent_id) === String(channelId)) {
+        byId.set(String(thread.id), thread);
+      }
+    }
+  };
+
+  const channelBody = await apiGet("/channels/" + channelId + "/threads?limit=100", [403, 404, 405]);
+  if (channelBody) {
+    const batch = Array.isArray(channelBody) ? channelBody : channelBody.threads || [];
+    remember(batch);
+  } else if (guildId) {
+    const guildBody = await apiGet("/guilds/" + guildId + "/threads/active", [403, 404, 405]);
+    if (guildBody && Array.isArray(guildBody.threads)) {
+      remember(guildBody.threads);
+    }
+  }
+
+  const cached = await listCachedThreads(channelId);
+  remember(cached);
+  return Array.from(byId.values());
+}
+
+async function pollChannelThreads(channelId) {
+  if (unloaded || !channelId) return;
+  const meta = await getChannelMeta(channelId, false, "");
+  if (unloaded) return;
+  const threads = await fetchActiveThreadsForChannel(channelId, meta.guildId);
+  if (unloaded) return;
+  const isBaseline = !baselinedChannels.has(channelId);
+  baselinedChannels.add(channelId);
+  for (const thread of threads) {
+    processDiscoveredThread(thread, isBaseline);
+  }
+}
+
+async function pollWatchedChannels() {
+  const watched = getAllWatchedIds();
+  for (const channelId of watched) {
+    if (unloaded) return;
+    await pollChannelThreads(channelId);
+  }
+}
+
+function startPollingLoop() {
+  if (pollingActive || typeof phoenix.sleep !== "function") return;
+  pollingActive = true;
+  runBackground(async () => {
+    while (!unloaded) {
+      if (getAllWatchedIds().length > 0) {
+        await pollWatchedChannels();
+      }
+      if (unloaded) break;
+      const before = Date.now();
+      await sleepMs(POLL_INTERVAL_MS);
+      if (unloaded) break;
+      if (Date.now() - before < 100) break;
+    }
+    pollingActive = false;
+  });
+}
+
 if (phoenix.gateway && typeof phoenix.on === "function") {
   if (phoenix.gateway.threadCreate) {
     phoenix.on(phoenix.gateway.threadCreate, onThreadCreate);
@@ -727,7 +928,15 @@ if (phoenix.gateway && typeof phoenix.on === "function") {
   if (phoenix.gateway.threadUpdate) {
     phoenix.on(phoenix.gateway.threadUpdate, onThreadUpdate);
   }
+  if (phoenix.gateway.threadListSync) {
+    phoenix.on(phoenix.gateway.threadListSync, onThreadListSync);
+  }
+  if (phoenix.gateway.messageCreate) {
+    phoenix.on(phoenix.gateway.messageCreate, onMessageCreate);
+  }
 }
+
+startPollingLoop();
 
 // ---------------------------------------------------------------- UI triggers
 
@@ -773,6 +982,7 @@ if (phoenix.commands && typeof phoenix.commands.register === "function") {
 if (typeof phoenix.onUnload === "function") {
   phoenix.onUnload(() => {
     unloaded = true;
+    pollingActive = false;
     for (const remove of removers) {
       try {
         if (typeof remove === "function") remove();
@@ -785,6 +995,7 @@ if (typeof phoenix.onUnload === "function") {
     seenCreated.clear();
     threadArchivedState.clear();
     lastUnarchiveStamp.clear();
+    baselinedChannels.clear();
   });
 }
 

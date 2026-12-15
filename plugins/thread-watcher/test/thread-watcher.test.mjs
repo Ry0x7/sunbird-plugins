@@ -31,6 +31,9 @@ function load(overrides = {}) {
     unload: null,
   };
   const storage = new Map();
+  if (overrides.watchedIds) {
+    storage.set("threadWatcher:watchedIds:v1", overrides.watchedIds);
+  }
   const settings = {};
   const responses = {
     "/channels/555": {
@@ -82,7 +85,7 @@ function load(overrides = {}) {
     log: {
       info: (...args) => calls.logs.push(args.join(" ")),
     },
-    sleep: async () => {},
+    sleep: overrides.sleep || (async () => {}),
     onUnload: (fn) => {
       calls.unload = fn;
     },
@@ -92,7 +95,10 @@ function load(overrides = {}) {
     gateway: {
       threadCreate: { name: "threadCreate" },
       threadUpdate: { name: "threadUpdate" },
+      threadListSync: { name: "threadListSync" },
+      messageCreate: { name: "messageCreate" },
     },
+    stores: overrides.stores,
     commands: {
       register: (cmd) => calls.commands.push(cmd),
     },
@@ -162,7 +168,7 @@ test("registers settings, menu actions, /watch-channel command, and thread gatew
   assert.equal(app.calls.commands.length, 1);
   assert.equal(app.calls.commands[0].name, "watch-channel");
   const listened = app.calls.events.map((e) => e.signal.name).sort();
-  assert.deepEqual(listened, ["threadCreate", "threadUpdate"]);
+  assert.deepEqual(listened, ["messageCreate", "threadCreate", "threadListSync", "threadUpdate"]);
 });
 
 test("right-clicking a channel or thread toggles watchedChannels and resolves parent", async () => {
@@ -505,4 +511,135 @@ test("unload removes menu actions and suppresses subsequent gateway alerts", asy
   });
   await settle();
   assert.equal(app.calls.notifications.length, 0);
+});
+
+test("THREAD_LIST_SYNC alerts on recent unjoined threads and ignores stale ones", async () => {
+  const app = load();
+  app.settings.watchedChannels = "555";
+  const nowIso = new Date().toISOString();
+  const oldIso = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+
+  app.emit("threadListSync", {
+    d: {
+      guild_id: "99",
+      channel_ids: ["555"],
+      threads: [
+        {
+          id: "t500",
+          type: 12,
+          parent_id: "555",
+          guild_id: "99",
+          name: "ticket-001",
+          owner_id: "u1",
+          thread_metadata: { archived: false, create_timestamp: nowIso },
+        },
+        {
+          id: "t501",
+          type: 12,
+          parent_id: "555",
+          guild_id: "99",
+          name: "old-ticket",
+          owner_id: "u1",
+          thread_metadata: { archived: false, create_timestamp: oldIso },
+        },
+      ],
+    },
+  });
+  await settle();
+
+  assert.equal(app.calls.notifications.length, 1);
+  assert.ok(app.calls.notifications[0].body.includes("ticket-001"));
+});
+
+test("MESSAGE_CREATE with embedded thread alerts on unjoined thread", async () => {
+  const app = load();
+  app.settings.watchedChannels = "555";
+  const nowIso = new Date().toISOString();
+
+  app.emit("messageCreate", {
+    d: {
+      id: "m1",
+      channel_id: "555",
+      content: "Need help with billing",
+      author: { id: "u1", username: "sika", global_name: "Sika" },
+      thread: {
+        id: "t502",
+        type: 12,
+        parent_id: "555",
+        guild_id: "99",
+        name: "ticket-002",
+        owner_id: "u1",
+        thread_metadata: { archived: false, create_timestamp: nowIso },
+      },
+    },
+  });
+  await settle();
+
+  assert.equal(app.calls.notifications.length, 1);
+  assert.ok(app.calls.notifications[0].body.includes("ticket-002"));
+});
+
+test("polling discovers new unjoined private threads after baseline without spamming old ones", async () => {
+  const oldIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const nowIso = new Date().toISOString();
+  const guildThreads = [
+    {
+      id: "t600",
+      type: 12,
+      parent_id: "555",
+      guild_id: "99",
+      name: "existing-ticket",
+      owner_id: "u1",
+      thread_metadata: { archived: false, create_timestamp: oldIso },
+    },
+  ];
+
+  let releaseSleep;
+  let sleepCount = 0;
+  const realNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  Date.now = () => fakeNow;
+
+  try {
+    const app = load({
+      watchedIds: ["555"],
+      responses: {
+        "/guilds/99/threads/active": { threads: guildThreads },
+      },
+      sleep: async (ms) => {
+        sleepCount += 1;
+        fakeNow += ms;
+        if (sleepCount === 1) {
+          await new Promise((resolve) => {
+            releaseSleep = resolve;
+          });
+        }
+      },
+    });
+    await settle();
+
+    // Baseline pass must not notify for existing-ticket.
+    assert.equal(app.calls.notifications.length, 0);
+
+    // Simulate a new private ticket thread created without adding the user.
+    guildThreads.push({
+      id: "t601",
+      type: 12,
+      parent_id: "555",
+      guild_id: "99",
+      name: "new-unjoined-ticket",
+      owner_id: "u1",
+      thread_metadata: { archived: false, create_timestamp: nowIso },
+    });
+
+    releaseSleep();
+    await settle();
+    app.calls.unload();
+    await settle();
+
+    assert.equal(app.calls.notifications.length, 1);
+    assert.ok(app.calls.notifications[0].body.includes("new-unjoined-ticket"));
+  } finally {
+    Date.now = realNow;
+  }
 });
