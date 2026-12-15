@@ -1,11 +1,11 @@
 // @description Export Discord forum threads as AI-readable Markdown into your brain system via a local receiver
-// @version 0.1.4
+// @version 0.1.5
 // @author Ry0x7
 // @permissions discord http
 
 "use strict";
 
-const PLUGIN_VERSION = "forum-brain 0.1.4";
+const PLUGIN_VERSION = "forum-brain 0.1.5";
 const LAST_KEY = "lastExport:";
 const FORUM_TYPES = [15, 16]; // GUILD_FORUM, GUILD_MEDIA
 const THREAD_TYPES = [11, 12]; // public thread, private thread
@@ -15,6 +15,7 @@ const CHRYYPT_SYNC_MAX_BYTES = 900 * 1024;
 
 let ABORT = false;
 let RUNNING = false;
+const removers = [];
 
 const settings = phoenix.settings.define({
   receiverUrl: {
@@ -78,8 +79,18 @@ const settings = phoenix.settings.define({
 // killed the install ("not a function", line in the startup log call).
 // Route every log line through this guard instead.
 function plog(msg) {
-  if (typeof phoenix.log === "function") phoenix.log(msg);
+  const logger = phoenix.log;
+  if (typeof logger === "function") logger(msg);
+  else if (logger && typeof logger.info === "function") logger.info(msg);
   else if (typeof console !== "undefined" && typeof console.log === "function") console.log(msg);
+}
+
+function toast(msg) {
+  if (phoenix.ui && typeof phoenix.ui.toast === "function") phoenix.ui.toast(msg);
+}
+
+function contextChannelId(ctx) {
+  return String((ctx && (ctx.channelId || ctx.id)) || "");
 }
 
 function runBackground(fn) {
@@ -88,7 +99,7 @@ function runBackground(fn) {
     .catch((err) => {
       const msg = (err && err.message) || String(err);
       plog("forum-brain error: " + msg);
-      phoenix.ui.toast("Forum export failed: " + msg);
+      toast("Forum export failed: " + msg);
     });
 }
 
@@ -134,6 +145,7 @@ async function apiGet(path, opts) {
     } catch (err) {
       throw new Error("discord.get " + path + ": " + ((err && err.message) || err));
     }
+    if (!res) throw new Error("discord.get " + path + ": empty response");
     if (res.status === 429) {
       rateLimited += 1;
       if (rateLimited > 5) throw new ApiError(429, path);
@@ -427,6 +439,7 @@ async function deliverDoc(doc) {
   try {
     res = await phoenix.fetch(receiverUrl() + "/thread", {
       method: "POST",
+      headers: { "content-type": "application/json" },
       body: { path: doc.path, content: doc.markdown, meta: doc.meta },
     });
   } catch (err) {
@@ -510,10 +523,151 @@ async function newestMessageId(threadId) {
   return Array.isArray(batch) && batch.length > 0 ? batch[0].id : null;
 }
 
+async function listThreadsViaSearch(channelId, archived) {
+  const threads = [];
+  let offset = 0;
+  for (let i = 0; i < 100; i++) {
+    const body = await apiGet(
+      "/channels/" +
+        channelId +
+        "/threads/search?archived=" +
+        (archived ? "true" : "false") +
+        "&sort_by=last_message_time&sort_order=desc&limit=25&offset=" +
+        offset,
+      { tolerate: [400, 403, 404, 405] }
+    );
+    if (!body) return i === 0 ? null : threads;
+    const batch = Array.isArray(body.threads) ? body.threads : [];
+    if (batch.length === 0) break;
+    threads.push.apply(threads, batch);
+    if (body.has_more === false) break;
+    if (batch.length < 25 && body.has_more !== true) break;
+    offset += batch.length;
+  }
+  return threads;
+}
+
+function threadFromCacheRow(row) {
+  if (!row || row.id === undefined || row.id === null || row.id === "") return null;
+  const type = row.type;
+  if (type !== undefined && type !== null && THREAD_TYPES.indexOf(Number(type)) === -1) return null;
+  const parent =
+    row.parent_id !== undefined ? row.parent_id
+    : row.parentId !== undefined ? row.parentId
+    : row.parent !== undefined ? row.parent
+    : row.channel_id !== undefined ? row.channel_id
+    : row.channelId;
+  return {
+    id: String(row.id),
+    type: type !== undefined && type !== null ? Number(type) : 11,
+    name: String(row.name || "untitled thread"),
+    parent_id: parent !== undefined && parent !== null ? String(parent) : "",
+    guild_id:
+      row.guild_id !== undefined ? String(row.guild_id)
+      : row.guildId !== undefined ? String(row.guildId)
+      : "",
+    thread_metadata: {
+      archived: Boolean(row.archived),
+      create_timestamp: row.create_timestamp || row.created_at || row.createdAt || "",
+      archive_timestamp: row.archive_timestamp || "",
+    },
+  };
+}
+
+async function listCachedThreads(channelId) {
+  const stores = phoenix.stores;
+  if (!stores || typeof stores.sql !== "function") return [];
+  let tables;
+  try {
+    tables = await stores.sql(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND (lower(name) LIKE ? OR lower(name) LIKE ?)",
+      "%thread%",
+      "%channel%"
+    );
+  } catch (err) {
+    return [];
+  }
+  if (!Array.isArray(tables)) return [];
+  const names = [];
+  for (const entry of tables) {
+    const name = entry && entry.name;
+    if (typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) names.push(name);
+  }
+  names.sort((a, b) => {
+    const at = a.toLowerCase().indexOf("thread") !== -1 ? 0 : 1;
+    const bt = b.toLowerCase().indexOf("thread") !== -1 ? 0 : 1;
+    return at - bt;
+  });
+  for (const table of names) {
+    let rows;
+    try {
+      rows = await stores.sql("SELECT * FROM " + table + " LIMIT 500");
+    } catch (err) {
+      continue;
+    }
+    if (!Array.isArray(rows)) continue;
+    const matched = [];
+    for (const row of rows) {
+      const thread = threadFromCacheRow(row);
+      if (thread && thread.parent_id === String(channelId)) matched.push(thread);
+    }
+    if (matched.length > 0) return matched;
+  }
+  return [];
+}
+
 async function listForumThreads(channel) {
+  const seen = new Map();
+  const add = (list, overwrite) => {
+    for (const t of list || []) {
+      if (!t || !t.id) continue;
+      const id = String(t.id);
+      if (overwrite || !seen.has(id)) seen.set(id, t);
+    }
+  };
+
   const primary = await tryListThreadsEndpoint(channel.id);
-  if (primary) return primary;
-  return listThreadsViaActiveAndArchived(channel);
+  if (primary && primary.length > 0) {
+    add(primary, true);
+    add(await listCachedThreads(channel.id), false);
+    return Array.from(seen.values());
+  }
+
+  const searchActive = await listThreadsViaSearch(channel.id, false);
+  const searchArchived = await listThreadsViaSearch(channel.id, true);
+  if (searchActive) add(searchActive, true);
+  if (searchArchived) add(searchArchived, true);
+
+  if (!searchActive) {
+    const active = await apiGet("/guilds/" + channel.guild_id + "/threads/active", {
+      tolerate: [403, 404, 405],
+    });
+    for (const t of (active && active.threads) || []) {
+      if (String(t.parent_id) === String(channel.id)) add([t], true);
+    }
+  }
+  if (!searchArchived) {
+    let before = "";
+    for (let i = 0; i < 100; i++) {
+      const body = await apiGet(
+        "/channels/" +
+          channel.id +
+          "/threads/archived/public?limit=100" +
+          (before ? "&before=" + encodeURIComponent(before) : ""),
+        { tolerate: [403, 404, 405] }
+      );
+      const batch = (body && body.threads) || [];
+      if (batch.length === 0) break;
+      add(batch, true);
+      if (!body.has_more) break;
+      const meta = batch[batch.length - 1].thread_metadata || {};
+      before = meta.archive_timestamp || "";
+      if (!before) break;
+    }
+  }
+
+  add(await listCachedThreads(channel.id), false);
+  return Array.from(seen.values());
 }
 
 async function tryListThreadsEndpoint(channelId) {
@@ -540,34 +694,7 @@ async function tryListThreadsEndpoint(channelId) {
   return threads;
 }
 
-async function listThreadsViaActiveAndArchived(channel) {
-  const guildId = channel.guild_id;
-  const seen = new Map();
-  const active = await apiGet("/guilds/" + guildId + "/threads/active", { tolerate: [403, 404] });
-  for (const t of (active && active.threads) || []) {
-    if (t.parent_id === channel.id) seen.set(t.id, t);
-  }
-  let before = "";
-  for (let i = 0; i < 100; i++) {
-    const body = await apiGet(
-      "/channels/" +
-        channel.id +
-        "/threads/archived/public?limit=100" +
-        (before ? "&before=" + encodeURIComponent(before) : ""),
-      { tolerate: [403, 404] }
-    );
-    const batch = (body && body.threads) || [];
-    if (batch.length === 0) break;
-    for (const t of batch) seen.set(t.id, t);
-    if (!body.has_more) break;
-    const meta = batch[batch.length - 1].thread_metadata || {};
-    before = meta.archive_timestamp || "";
-    if (!before) break;
-  }
-  const out = [];
-  seen.forEach((t) => out.push(t));
-  return out;
-}
+
 
 // ---------------------------------------------------------------- export core
 
@@ -748,11 +875,12 @@ phoenix.commands.register({
   async execute(args, ctx) {
     if (!(await acquireRun())) return;
     try {
-      if (!ctx.channelId) {
+      const channelId = contextChannelId(ctx);
+      if (!channelId) {
         ctx.reply("Open a forum channel first.");
         return;
       }
-      const resolved = await resolveChannelContext(ctx.channelId);
+      const resolved = await resolveChannelContext(channelId);
       if (resolved.error) {
         ctx.reply(resolved.error);
         return;
@@ -792,11 +920,16 @@ phoenix.commands.register({
   async execute(args, ctx) {
     if (!(await acquireRun())) return;
     try {
-      if (!ctx.channelId) {
+      const channelId = contextChannelId(ctx);
+      if (!channelId) {
         ctx.reply("Open a channel in the guild first.");
         return;
       }
-      const current = await apiGet("/channels/" + ctx.channelId);
+      const current = await apiGet("/channels/" + channelId);
+      if (!current || !current.guild_id) {
+        ctx.reply("Could not read that channel.");
+        return;
+      }
       const guild = await apiGet("/guilds/" + current.guild_id);
       const stats = newStats();
       ctx.reply("Exporting every forum channel in " + guild.name + "...");
@@ -862,42 +995,47 @@ phoenix.commands.register({
 
 // ---------------------------------------------------------------- message action
 
-phoenix.ui.addMessageAction({
-  label: "Export thread to brain",
-  onPress(ctx) {
-    runBackground(async () => {
-      if (!(await acquireRun())) return;
-      try {
-        if (!ctx.channelId) {
-          phoenix.ui.toast("Open the thread first.");
-          return;
-        }
-        const resolved = await resolveThreadContext(ctx.channelId);
-        if (resolved.error) {
-          phoenix.ui.toast(resolved.error);
-          return;
-        }
-        phoenix.ui.toast("Exporting \"" + resolved.thread.name + "\"...");
-        const stats = newStats();
-        const channels = await listGuildChannels(resolved.guild.id);
-        const channelNames = new Map();
-        for (const c of channels) channelNames.set(c.id, c.name);
-        await exportThread({
-          guild: resolved.guild,
-          channel: resolved.channel,
-          thread: resolved.thread,
-          stats: stats,
-          allowClipboard: true,
-          channelNames: channelNames,
+if (phoenix.ui && typeof phoenix.ui.addMessageAction === "function") {
+  removers.push(
+    phoenix.ui.addMessageAction({
+      label: "Export thread to brain",
+      onPress(ctx) {
+        runBackground(async () => {
+          if (!(await acquireRun())) return;
+          try {
+            const channelId = contextChannelId(ctx);
+            if (!channelId) {
+              toast("Open the thread first.");
+              return;
+            }
+            const resolved = await resolveThreadContext(channelId);
+            if (resolved.error) {
+              toast(resolved.error);
+              return;
+            }
+            toast("Exporting \"" + resolved.thread.name + "\"...");
+            const stats = newStats();
+            const channels = await listGuildChannels(resolved.guild.id);
+            const channelNames = new Map();
+            for (const c of channels) channelNames.set(c.id, c.name);
+            await exportThread({
+              guild: resolved.guild,
+              channel: resolved.channel,
+              thread: resolved.thread,
+              stats: stats,
+              allowClipboard: true,
+              channelNames: channelNames,
+            });
+            toast("Exported \"" + resolved.thread.name + "\".");
+            if (ctx && typeof ctx.reply === "function") ctx.reply("Saved to the brain receiver.");
+          } finally {
+            releaseRun();
+          }
         });
-        phoenix.ui.toast("Exported \"" + resolved.thread.name + "\".");
-        if (ctx.reply) ctx.reply("Saved to the brain receiver.");
-      } finally {
-        releaseRun();
-      }
-    });
-  },
-});
+      },
+    })
+  );
+}
 
 // ---------------------------------------------------------------- channel menu
 
@@ -906,63 +1044,75 @@ phoenix.ui.addMessageAction({
 // to export a forum: right-click the forum (or a thread inside it, which
 // resolves to the parent forum) and pick "Export forum to brain". The
 // entry validates the target on press and explains when it is not a forum.
-if (typeof phoenix.ui.addMenuAction === "function") {
-  phoenix.ui.addMenuAction({
-    target: "channel",
-    label: "Export forum to brain",
-    onPress(ctx) {
-      runBackground(async () => {
-        if (!(await acquireRun())) return;
-        try {
-          const say = (text) => {
-            if (ctx && typeof ctx.reply === "function") ctx.reply(text);
-            else if (typeof phoenix.ui.toast === "function") phoenix.ui.toast(text);
-          };
-          if (!ctx || !ctx.channelId) {
-            say("Right-click a forum channel first.");
-            return;
-          }
-          const resolved = await resolveChannelContext(ctx.channelId);
-          if (resolved.error) {
-            say(resolved.error);
-            return;
-          }
-          const channel = resolved.channel;
-          const guild = await apiGet("/guilds/" + channel.guild_id);
-          const channels = await listGuildChannels(guild.id);
-          const channelNames = new Map();
-          for (const c of channels) channelNames.set(c.id, c.name);
-          const stats = newStats();
-          say("Exporting every thread in #" + channel.name + "...");
+if (phoenix.ui && typeof phoenix.ui.addMenuAction === "function") {
+  removers.push(
+    phoenix.ui.addMenuAction({
+      target: "channel",
+      label: "Export forum to brain",
+      onPress(ctx) {
+        runBackground(async () => {
+          if (!(await acquireRun())) return;
           try {
-            const total = await exportForumChannel(guild, channel, channelNames, stats, null);
-            say("#" + channel.name + ": " + total + " threads. " + statsLine(stats));
-          } catch (err) {
-            if (err && err.isReceiver) {
-              say(
-                "Stopped: " + err.message + ". " + statsLine(stats) +
-                  " Start the receiver and run again; already-exported threads are skipped."
-              );
+            const say = (text) => {
+              if (ctx && typeof ctx.reply === "function") ctx.reply(text);
+              else toast(text);
+            };
+            const channelId = contextChannelId(ctx);
+            if (!channelId) {
+              say("Right-click a forum channel first.");
               return;
             }
-            throw err;
+            const resolved = await resolveChannelContext(channelId);
+            if (resolved.error) {
+              say(resolved.error);
+              return;
+            }
+            const channel = resolved.channel;
+            const guild = await apiGet("/guilds/" + channel.guild_id);
+            const channels = await listGuildChannels(guild.id);
+            const channelNames = new Map();
+            for (const c of channels) channelNames.set(c.id, c.name);
+            const stats = newStats();
+            say("Exporting every thread in #" + channel.name + "...");
+            try {
+              const total = await exportForumChannel(guild, channel, channelNames, stats, null);
+              say("#" + channel.name + ": " + total + " threads. " + statsLine(stats));
+            } catch (err) {
+              if (err && err.isReceiver) {
+                say(
+                  "Stopped: " + err.message + ". " + statsLine(stats) +
+                    " Start the receiver and run again; already-exported threads are skipped."
+                );
+                return;
+              }
+              throw err;
+            }
+            if (stats.errors.length > 0) {
+              say("Problems:\n- " + stats.errors.slice(0, 10).join("\n- "));
+            }
+          } finally {
+            releaseRun();
           }
-          if (stats.errors.length > 0) {
-            say("Problems:\n- " + stats.errors.slice(0, 10).join("\n- "));
-          }
-        } finally {
-          releaseRun();
-        }
-      });
-    },
-  });
+        });
+      },
+    })
+  );
 }
 
 // ---------------------------------------------------------------- lifecycle
 
-phoenix.onUnload(() => {
-  ABORT = true;
-  RUNNING = false;
-});
+if (typeof phoenix.onUnload === "function") {
+  phoenix.onUnload(() => {
+    ABORT = true;
+    RUNNING = false;
+    for (const remove of removers) {
+      try {
+        if (typeof remove === "function") remove();
+      } catch (err) {
+        // One bad remover must not block the rest.
+      }
+    }
+  });
+}
 
-plog("forum-brain 0.1.4 loaded");
+plog("forum-brain 0.1.5 loaded");

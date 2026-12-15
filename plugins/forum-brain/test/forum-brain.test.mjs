@@ -171,7 +171,9 @@ function loadPlugin(overrides = {}) {
   const registered = [];
   const actions = [];
   const menuActions = [];
-  const state = { rateLimitOnce: new Map(), fetchThrows: false, syncJson: false, schema: null };
+  const state = { rateLimitOnce: new Map(), fetchThrows: false, syncJson: false, schema: null, routeOverride: overrides.route || null };
+  const removed = [];
+  let unloadHandler = null;
   const settingsValues = {};
 
   const mockPhoenix = {
@@ -192,8 +194,8 @@ function loadPlugin(overrides = {}) {
     },
     commands: { register: (o) => registered.push(o) },
     ui: {
-      addMessageAction: (o) => actions.push(o),
-      addMenuAction: (o) => menuActions.push(o),
+      addMessageAction: (o) => { actions.push(o); return () => removed.push("message:" + o.label); },
+      addMenuAction: (o) => { menuActions.push(o); return () => removed.push("menu:" + o.label); },
       toast: (t) => toasts.push(t),
       copy: (t) => copies.push(t),
       notify: () => {},
@@ -206,7 +208,8 @@ function loadPlugin(overrides = {}) {
           state.rateLimitOnce.delete(pathname);
           return makeRes(429, { retry_after: retryAfter, global: false }, state.syncJson);
         }
-        const out = route(pathname, params);
+        const custom = state.routeOverride ? state.routeOverride(pathname, params) : undefined;
+        const out = custom !== undefined ? custom : route(pathname, params);
         if (out && out.__status !== undefined) return makeRes(out.__status, out.body ?? {}, state.syncJson);
         if (out === undefined) return makeRes(404, {}, state.syncJson);
         return makeRes(200, out, state.syncJson);
@@ -219,15 +222,16 @@ function loadPlugin(overrides = {}) {
     },
     async sleep(ms) { sleeps.push(ms); },
     log: () => {},
-    onUnload: () => {},
+    onUnload: (fn) => { unloadHandler = fn; },
   };
 
+  if (overrides.stores) mockPhoenix.stores = overrides.stores;
   if (overrides.omitSleep) delete mockPhoenix.sleep;
   if (overrides.omitFetch) delete mockPhoenix.fetch;
   if (overrides.syncJson) state.syncJson = true;
 
   vm.runInNewContext(source, { phoenix: mockPhoenix }, { filename: "forum-brain.js" });
-  return { mockPhoenix, storageMap, posts, replies, toasts, copies, sleeps, registered, actions, menuActions, state, settingsValues };
+  return { mockPhoenix, storageMap, posts, replies, toasts, copies, sleeps, registered, actions, menuActions, removed, state, settingsValues, unload: () => unloadHandler && unloadHandler() };
 }
 
 function makeCtx(env, channelId) {
@@ -273,7 +277,7 @@ test("export-forum exports every thread with hydrated, AI-readable markdown", as
   assert.match(md, /^message_count: 3$/m);
   assert.match(md, /^participants: \["Sika", "carl-bot \(bot\)", "chryypt"\]$/m);
   assert.match(md, /^tags: \["solved"\]$/m);
-  assert.match(md, /^exported_by: "forum-brain 0\.1\.4"$/m);
+  assert.match(md, /^exported_by: "forum-brain 0\.1\.5"$/m);
   assert.match(md, /^# Fixing the flux capacitor noise$/m);
   assert.match(md, /\*\*Sika\*\* · 2026-12-01T10:00:00\.000\+00:00 · edited/);
   assert.match(md, /Ping @Sika in #hardware-help for role @mod/);
@@ -539,4 +543,88 @@ test("Chryypt-OS sync failure does not abort local receiver export", async () =>
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
   assert.equal(env.posts.filter((p) => p.url.endsWith("/thread")).length, 2);
   assert.ok(env.replies.some((r) => r.includes("Exported 2, skipped 0, failed 0")));
+});
+
+// -------------------------------------------------- forum discovery & menu regressions
+
+test("forum export uses /threads/search for active and archived threads when /threads and /threads/active are refused", async () => {
+  const env = loadPlugin({
+    route(pathname, params) {
+      if (pathname === "/channels/555/threads") return { __status: 405 };
+      if (pathname === "/guilds/99/threads/active") return { __status: 403 };
+      if (pathname === "/channels/555/threads/archived/public") return { __status: 405 };
+      if (pathname === "/channels/555/threads/search") {
+        if (params.get("archived") === "false") {
+          return { threads: [T1], has_more: false };
+        }
+        if (params.get("archived") === "true") {
+          return { threads: [T2], has_more: false };
+        }
+      }
+      return undefined;
+    },
+  });
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.equal(env.posts.length, 2, "both active and archived threads exported via /threads/search");
+  assert.ok(env.posts.some((p) => p.body.path.endsWith("_777.md")));
+  assert.ok(env.posts.some((p) => p.body.path.endsWith("_888.md")));
+});
+
+test("forum export falls back to phoenix.stores cache when all REST thread-list routes return 405", async () => {
+  const env = loadPlugin({
+    route(pathname) {
+      if (pathname === "/channels/555/threads") return { __status: 405 };
+      if (pathname === "/channels/555/threads/search") return { __status: 405 };
+      if (pathname === "/guilds/99/threads/active") return { __status: 405 };
+      if (pathname === "/channels/555/threads/archived/public") return { __status: 405 };
+      return undefined;
+    },
+    stores: {
+      async sql(query) {
+        if (query.includes("sqlite_master")) return [{ name: "threads" }];
+        return [
+          {
+            id: "777",
+            type: 11,
+            name: T1.name,
+            parent_id: "555",
+            guild_id: "99",
+            archived: 0,
+            create_timestamp: T1.thread_metadata.create_timestamp,
+          },
+        ];
+      },
+    },
+  });
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.equal(env.posts.length, 1, "active thread recovered from local phoenix.stores cache");
+  assert.ok(env.posts[0].body.path.endsWith("_777.md"));
+});
+
+test("empty /channels/{id}/threads response does not skip fallback discovery", async () => {
+  const env = loadPlugin({
+    route(pathname, params) {
+      if (pathname === "/channels/555/threads") return { threads: [], has_more: false };
+      if (pathname === "/channels/555/threads/search" && params.get("archived") === "false") {
+        return { threads: [T1], has_more: false };
+      }
+      if (pathname === "/channels/555/threads/search" && params.get("archived") === "true") {
+        return { threads: [], has_more: false };
+      }
+      return undefined;
+    },
+  });
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.equal(env.posts.length, 1);
+  assert.ok(env.posts[0].body.path.endsWith("_777.md"));
+});
+
+test("channel menu action accepts ctx.id when ctx.channelId is absent and unload cleans up UI actions", async () => {
+  const env = loadPlugin();
+  const replies = [];
+  menuAction(env).onPress({ id: "555", reply: (t) => replies.push(t) });
+  await pollUntil(() => env.posts.length === 2, 2000);
+  env.unload();
+  assert.ok(env.removed.includes("menu:Export forum to brain"));
+  assert.ok(env.removed.includes("message:Export thread to brain"));
 });
