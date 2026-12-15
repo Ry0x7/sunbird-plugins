@@ -5,8 +5,9 @@
 
 "use strict";
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 const STORE_KEY = "threadWatcher:channels:v1";
+const WATCHED_KEY = "threadWatcher:watchedIds:v1";
 const THREAD_TYPES = [11, 12];
 const MAX_TRACKED = 500;
 const STALE_CREATE_MS = 5 * 60 * 1000;
@@ -191,12 +192,47 @@ function parseFilterTerms(raw) {
     .filter(Boolean);
 }
 
+let storedWatchedIds = loadStoredWatchedIds();
+
+function loadStoredWatchedIds() {
+  if (!phoenix.storage || typeof phoenix.storage.get !== "function") return [];
+  try {
+    const raw = phoenix.storage.get(WATCHED_KEY);
+    return Array.isArray(raw) ? raw.map((id) => String(id)).filter(Boolean) : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+function saveStoredWatchedIds(ids) {
+  storedWatchedIds = ids.slice();
+  if (!phoenix.storage || typeof phoenix.storage.set !== "function") return;
+  try {
+    phoenix.storage.set(WATCHED_KEY, storedWatchedIds);
+  } catch (err) {
+    plog("thread-watcher save watched IDs failed: " + ((err && err.message) || err));
+  }
+}
+
+function getAllWatchedIds() {
+  const combined = new Set(storedWatchedIds);
+  for (const id of parseChannelIds(settings.watchedChannels)) {
+    combined.add(id);
+  }
+  return Array.from(combined);
+}
+
 function watchedChannelSet() {
-  return new Set(parseChannelIds(settings.watchedChannels));
+  return new Set(getAllWatchedIds());
 }
 
 function setWatchedChannelIds(ids) {
-  settings.watchedChannels = ids.join(", ");
+  saveStoredWatchedIds(ids);
+  try {
+    settings.watchedChannels = ids.join(", ");
+  } catch (err) {
+    // Sunbird settings proxies may be read-only; phoenix.storage holds the canonical list.
+  }
 }
 
 function isWatchedId(id) {
@@ -356,7 +392,7 @@ async function setChannelWatched(channelId, shouldWatch, replyFn) {
     saveChannelCache();
   }
 
-  const ids = parseChannelIds(settings.watchedChannels);
+  const ids = getAllWatchedIds();
   const already = ids.indexOf(targetId) !== -1;
 
   if (shouldWatch === null) shouldWatch = !already;
@@ -482,39 +518,51 @@ async function sendTestWebhook() {
 
 function normalizeThreadPayload(payload) {
   if (!payload || typeof payload !== "object") return null;
-  const ch = payload.channel && typeof payload.channel === "object" ? payload.channel : payload;
-  const id = String(ch.id || payload.id || "");
-  const parentId = String(ch.parent_id || payload.parent_id || payload.channel_id || payload.channelId || "");
+  const root = payload.d && typeof payload.d === "object" ? payload.d : payload;
+  const ch =
+    root.channel && typeof root.channel === "object"
+      ? root.channel
+      : root.thread && typeof root.thread === "object"
+        ? root.thread
+        : root;
+  const id = String(ch.id || root.id || "");
+  const parentId = String(ch.parent_id || root.parent_id || root.channel_id || root.channelId || "");
   if (!id || !parentId) return null;
-  const meta = ch.thread_metadata || payload.thread_metadata || {};
+  const meta = ch.thread_metadata || root.thread_metadata || {};
   const appliedRaw = Array.isArray(ch.applied_tags)
     ? ch.applied_tags
-    : Array.isArray(payload.applied_tags)
-      ? payload.applied_tags
+    : Array.isArray(root.applied_tags)
+      ? root.applied_tags
       : [];
-  const message = payload.message && typeof payload.message === "object" ? payload.message : null;
-  const inlineAuthor = payload.author || payload.owner || (message && message.author) || null;
+  const message = root.message && typeof root.message === "object" ? root.message : null;
+  const inlineAuthor = root.author || root.owner || (message && message.author) || null;
   return {
     id: id,
     parentId: parentId,
-    guildId: String(ch.guild_id || payload.guild_id || ""),
-    name: String(ch.name || payload.name || "untitled thread"),
-    ownerId: String(ch.owner_id || payload.owner_id || (inlineAuthor && inlineAuthor.id) || ""),
+    type: typeof ch.type === "number" ? ch.type : typeof root.type === "number" ? root.type : 11,
+    guildId: String(ch.guild_id || root.guild_id || ""),
+    name: String(ch.name || root.name || "untitled thread"),
+    ownerId: String(ch.owner_id || root.owner_id || (inlineAuthor && inlineAuthor.id) || ""),
     appliedTags: appliedRaw.map((tag) => String(tag)),
     meta: meta,
-    newlyCreated: payload.newly_created !== undefined ? payload.newly_created : ch.newly_created,
-    beforeArchived: payload.before_archived === true || payload.previous_archived === true,
+    newlyCreated: root.newly_created !== undefined ? root.newly_created : ch.newly_created,
+    beforeArchived: root.before_archived === true || root.previous_archived === true,
     starterText: message && typeof message.content === "string" ? message.content : "",
     inlineAuthor: inlineAuthor,
   };
 }
 
 function isStaleCreate(info) {
-  if (info.newlyCreated === false) return true;
   if (info.newlyCreated === true) return false;
   const createdStr = info.meta && info.meta.create_timestamp;
-  if (!createdStr) return false;
-  const createdMs = Date.parse(createdStr);
+  const createdMs = createdStr ? Date.parse(createdStr) : NaN;
+  // Private ticket threads often fire THREAD_CREATE with newly_created=false when staff are added right after creation.
+  if (info.newlyCreated === false) {
+    if (info.type === 12 && !isNaN(createdMs) && Date.now() - createdMs <= STALE_CREATE_MS) {
+      return false;
+    }
+    return true;
+  }
   if (isNaN(createdMs)) return false;
   return Date.now() - createdMs > STALE_CREATE_MS;
 }
@@ -576,6 +624,7 @@ async function handleMatchedThread(info, eventType) {
   const tagSuffix = resolvedTags.length > 0 ? " [" + resolvedTags.join(", ") + "]" : "";
   const body = '"' + info.name + '" by ' + authorName + tagSuffix;
 
+  let notifiedDesktop = false;
   if (settings.desktopNotify && phoenix.ui && typeof phoenix.ui.notify === "function") {
     try {
       phoenix.ui.notify({
@@ -584,12 +633,13 @@ async function handleMatchedThread(info, eventType) {
         durationMs: 8000,
         onPress: () => openThread(guildId, info.id),
       });
+      notifiedDesktop = true;
     } catch (err) {
       plog("thread-watcher notify failed: " + ((err && err.message) || err));
     }
   }
 
-  if (settings.showToast) {
+  if (settings.showToast || (settings.desktopNotify && !notifiedDesktop)) {
     toast(heading + ": " + body);
   }
 
