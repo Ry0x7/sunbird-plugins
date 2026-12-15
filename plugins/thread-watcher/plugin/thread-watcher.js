@@ -78,8 +78,8 @@ const settings = phoenix.settings.define({
   },
   assistWebhookUrl: {
     type: "text",
-    title: "AI assist webhook URL (reply-only)",
-    description: "Optional local webhook (e.g. Chryypt-OS) triggered ONLY when you reply in a thread under a watched channel. Scrapes recent messages for AI draft help.",
+    title: "AI assist webhook URL",
+    description: "Optional local webhook (e.g. Chryypt-OS) for Thread Assist via right-click, /assist-thread, or optional auto-assist on reply.",
     default: "",
   },
   syncThreads: {
@@ -87,6 +87,12 @@ const settings = phoenix.settings.define({
     title: "Sync joined threads to Chryypt-OS",
     description: "Needs the AI assist webhook URL on a loopback host. Sends the last 50 messages of threads you have joined under watched channels to the local server so your agent can read them. Turn off to stop sending.",
     default: true,
+  },
+  autoAssistOnReply: {
+    type: "switch",
+    title: "Auto-assist on reply",
+    description: "Automatically trigger Thread Assist whenever you reply in a thread under a watched channel.",
+    default: false,
   },
   assistTargetChannelId: {
     type: "text",
@@ -903,8 +909,108 @@ function formatScrapedMessage(msg, ownerUserId, requesterId) {
   };
 }
 
-async function handleOwnerThreadReply(root) {
+async function postThreadAssist(ch, options) {
+  const channelId = String(ch.id);
+  const parentId = String(ch.parent_id);
+  const appliedTags = Array.isArray(ch.applied_tags) ? ch.applied_tags.map((t) => String(t)) : [];
+  const guildId = String(ch.guild_id || options.fallbackGuildId || "");
+  const channelMeta = await getChannelMeta(parentId, appliedTags.length > 0, guildId);
+  if (unloaded) return false;
+
+  const rawMessages = await apiGet(
+    "/channels/" + channelId + "/messages?limit=" + ASSIST_SCRAPE_LIMIT,
+    [403, 404]
+  );
+  if (unloaded) return false;
+
+  const list = Array.isArray(rawMessages) ? rawMessages.slice().reverse() : [];
+  if (options.triggerRoot && options.triggerMessageId && !list.some((m) => m && String(m.id) === options.triggerMessageId)) {
+    list.push(options.triggerRoot);
+  }
+  const requesterId = resolveRequesterId(list, ch.owner_id, options.meId);
+  const messages = list.map((m) => formatScrapedMessage(m, options.meId, requesterId));
+  const resolvedTags = appliedTags.map((tagId) => channelMeta.tags[tagId]).filter(Boolean);
+  const resolvedGuildId = guildId || channelMeta.guildId || "";
+
+  const targetChannelId = getAssistTargetChannelId();
+  const assistPayload = {
+    event: options.event,
+    plugin: "thread-watcher",
+    version: VERSION,
+    thread: {
+      id: channelId,
+      name: String(ch.name || "untitled thread"),
+      url: threadWebUrl(resolvedGuildId, channelId),
+      deep_link: threadDeepLink(resolvedGuildId, channelId),
+      owner_id: String(ch.owner_id || ""),
+      tags: resolvedTags,
+      applied_tag_ids: appliedTags,
+      created_at: String((ch.thread_metadata && ch.thread_metadata.create_timestamp) || ""),
+    },
+    channel: {
+      id: parentId,
+      name: channelMeta.name || parentId,
+    },
+    guild: {
+      id: resolvedGuildId,
+      name: channelMeta.guildName || "",
+    },
+    messages: messages,
+    bot_messages: messages.filter((m) => m.author_is_bot),
+    timestamp: new Date().toISOString(),
+  };
+  if (options.triggerRoot) {
+    assistPayload.trigger_message = formatScrapedMessage(options.triggerRoot, options.meId, requesterId);
+  }
+  if (targetChannelId) assistPayload.target_channel_id = targetChannelId;
+  return await postWebhook(options.assistUrl, assistPayload);
+}
+
+async function assistThread(channelId, replyFn) {
+  const say = replyFn || toast;
   if (unloaded) return;
+  if (!channelId) {
+    say("Select or right-click a thread first.");
+    return;
+  }
+  const assistUrl = getAssistWebhookUrl();
+  if (assistUrl === "") {
+    say("Set an AI assist webhook URL first.");
+    return;
+  }
+  if (assistUrl === null) {
+    say("AI assist webhook URL must start with http:// or https://");
+    return;
+  }
+
+  const ch = await apiGet("/channels/" + channelId, [403, 404]);
+  if (unloaded) return;
+  if (!ch || !ch.id || THREAD_TYPES.indexOf(ch.type) === -1 || !ch.parent_id) {
+    say("Select or right-click a thread to run Thread Assist.");
+    return;
+  }
+
+  parentOfThread.set(String(ch.id), String(ch.parent_id));
+  capMap(parentOfThread, MAX_TRACKED);
+
+  const meId = await resolveCurrentUserId();
+  if (unloaded) return;
+
+  const ok = await postThreadAssist(ch, {
+    event: "thread_manual_assist",
+    assistUrl: assistUrl,
+    meId: meId,
+    fallbackGuildId: "",
+    triggerRoot: null,
+    triggerMessageId: "",
+  });
+  if (!unloaded) {
+    say(ok ? "Sent thread to Thread Assist." : "Thread Assist failed. Check webhook URL and receiver logs.");
+  }
+}
+
+async function handleOwnerThreadReply(root) {
+  if (unloaded || !settings.autoAssistOnReply) return;
   const assistUrl = getAssistWebhookUrl();
   if (!assistUrl) {
     if (assistUrl === null) {
@@ -939,57 +1045,14 @@ async function handleOwnerThreadReply(root) {
     capSet(seenAssistMessages, MAX_TRACKED);
   }
 
-  const appliedTags = Array.isArray(ch.applied_tags) ? ch.applied_tags.map((t) => String(t)) : [];
-  const guildId = String(ch.guild_id || root.guild_id || "");
-  const channelMeta = await getChannelMeta(parentId, appliedTags.length > 0, guildId);
-  if (unloaded) return;
-
-  const rawMessages = await apiGet(
-    "/channels/" + channelId + "/messages?limit=" + ASSIST_SCRAPE_LIMIT,
-    [403, 404]
-  );
-  if (unloaded) return;
-
-  const list = Array.isArray(rawMessages) ? rawMessages.slice().reverse() : [];
-  if (messageId && !list.some((m) => m && String(m.id) === messageId)) {
-    list.push(root);
-  }
-  const requesterId = resolveRequesterId(list, ch.owner_id, meId);
-  const messages = list.map((m) => formatScrapedMessage(m, meId, requesterId));
-  const botMessages = messages.filter((m) => m.author_is_bot);
-  const resolvedTags = appliedTags.map((tagId) => channelMeta.tags[tagId]).filter(Boolean);
-  const resolvedGuildId = guildId || channelMeta.guildId || "";
-
-  const targetChannelId = getAssistTargetChannelId();
-  const assistPayload = {
+  await postThreadAssist(ch, {
     event: "thread_owner_reply",
-    plugin: "thread-watcher",
-    version: VERSION,
-    thread: {
-      id: channelId,
-      name: String(ch.name || "untitled thread"),
-      url: threadWebUrl(resolvedGuildId, channelId),
-      deep_link: threadDeepLink(resolvedGuildId, channelId),
-      owner_id: String(ch.owner_id || ""),
-      tags: resolvedTags,
-      applied_tag_ids: appliedTags,
-      created_at: String((ch.thread_metadata && ch.thread_metadata.create_timestamp) || ""),
-    },
-    channel: {
-      id: parentId,
-      name: channelMeta.name || parentId,
-    },
-    guild: {
-      id: resolvedGuildId,
-      name: channelMeta.guildName || "",
-    },
-    trigger_message: formatScrapedMessage(root, meId, requesterId),
-    messages: messages,
-    bot_messages: botMessages,
-    timestamp: new Date().toISOString(),
-  };
-  if (targetChannelId) assistPayload.target_channel_id = targetChannelId;
-  await postWebhook(assistUrl, assistPayload);
+    assistUrl: assistUrl,
+    meId: meId,
+    fallbackGuildId: root.guild_id || "",
+    triggerRoot: root,
+    triggerMessageId: messageId,
+  });
 }
 
 // ---------------------------------------------------------------- thread sync
@@ -1151,7 +1214,14 @@ function onMessageCreate(payload) {
   }
   const threadParent = parentOfThread.get(String(root.channel_id || ""));
   if (threadParent && isWatchedId(threadParent)) queueThreadSync(String(root.channel_id));
-  if (root.channel_id && root.author && root.author.id && !isWatchedId(root.channel_id) && getAssistWebhookUrl() !== "") {
+  if (
+    settings.autoAssistOnReply &&
+    root.channel_id &&
+    root.author &&
+    root.author.id &&
+    !isWatchedId(root.channel_id) &&
+    getAssistWebhookUrl() !== ""
+  ) {
     runBackground(() => handleOwnerThreadReply(root));
   }
 }
@@ -1341,6 +1411,17 @@ if (phoenix.ui && typeof phoenix.ui.addMenuAction === "function") {
       },
     })
   );
+  removers.push(
+    phoenix.ui.addMenuAction({
+      target: "channel",
+      label: "Assist with this thread",
+      visible: (ctx) => Boolean(ctx && (ctx.channelId || ctx.id)),
+      onPress: (ctx) => {
+        const id = (ctx && (ctx.channelId || ctx.id)) || "";
+        runBackground(() => assistThread(id, null));
+      },
+    })
+  );
 }
 
 if (phoenix.commands && typeof phoenix.commands.register === "function") {
@@ -1350,6 +1431,14 @@ if (phoenix.commands && typeof phoenix.commands.register === "function") {
     async execute(args, ctx) {
       const reply = ctx && typeof ctx.reply === "function" ? (text) => ctx.reply(text) : toast;
       await setChannelWatched(ctx && ctx.channelId, null, reply);
+    },
+  });
+  phoenix.commands.register({
+    name: "assist-thread",
+    description: "Scrape the current thread's last 50 messages and send to Thread Assist",
+    async execute(args, ctx) {
+      const reply = ctx && typeof ctx.reply === "function" ? (text) => ctx.reply(text) : toast;
+      await assistThread(ctx && ctx.channelId, reply);
     },
   });
 }

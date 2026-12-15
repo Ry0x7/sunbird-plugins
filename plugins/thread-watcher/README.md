@@ -12,6 +12,7 @@ A [Sunbird](https://github.com/sunbird-tools/sunbird) plugin for Discord Phoenix
 - **Reopened thread detection:** optionally alerts when an archived thread in a watched channel is unarchived, while ignoring routine renames and edits.
 - **Actionable notifications & quick jump:** shows a native Sunbird notification banner (`phoenix.ui.notify`) with thread title, author, channel, and tags — clicking it opens `discord://discord.com/channels/<guild>/<thread>` (falling back to clipboard copy when `openUrl` is unavailable), plus an optional toast.
 - **Joined-thread sync (optional):** keeps the local Chryypt-OS server up to date with the threads you have joined under watched channels, so your agent can read them on demand. See [Thread sync](#thread-sync).
+- **Thread Assist (optional):** right-click a thread and pick **Assist with this thread**, or run `/assist-thread` inside it, to send its last 50 messages to the AI assist webhook for a draft reply. Automatic assist on reply is off unless you turn it on.
 - **Optional webhook notifier:** configure an `http://` or `https://` Webhook URL to POST a compact JSON payload on every matched thread, with a **Test webhook** button in Settings.
 
 ## Install
@@ -49,7 +50,9 @@ Permissions in the header are space-separated (`discord gateway http`).
 | Show toast | on | Also show a brief Sunbird toast. |
 | Notification sound | off | Best-effort notification sound when supported by the Sunbird runtime (current Phoenix builds do not expose a JS sound API yet). |
 | Webhook URL | empty | Optional `http://` or `https://` endpoint to receive matched thread JSON POSTs. |
-| AI assist webhook URL | empty | Local Chryypt-OS assist endpoint, triggered only when you reply in a watched thread. Also decides where thread sync posts. |
+| AI assist webhook URL | empty | Local Chryypt-OS assist endpoint, used by manual and auto assist. Also decides where thread sync posts. |
+| Auto-assist on reply | off | Also trigger Thread Assist whenever you reply in a thread under a watched channel. |
+| AI assist target channel ID | empty | Discord channel that receives assist drafts instead of DMs. |
 | Sync joined threads to Chryypt-OS | on | Send snapshots of threads you have joined under watched channels to the host of the AI assist webhook URL. Turn off to stop sending. |
 | Test webhook | button | Sends a `thread_watcher_test` JSON POST to verify your Webhook URL. |
 
