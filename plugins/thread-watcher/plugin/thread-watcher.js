@@ -5,14 +5,16 @@
 
 "use strict";
 
-const VERSION = "0.1.1";
+const VERSION = "0.1.2";
 const STORE_KEY = "threadWatcher:channels:v1";
 const WATCHED_KEY = "threadWatcher:watchedIds:v1";
+const ASSIST_WEBHOOK_KEY = "threadWatcher:assistWebhookUrl:v1";
 const THREAD_TYPES = [11, 12];
 const MAX_TRACKED = 500;
 const STALE_CREATE_MS = 5 * 60 * 1000;
 const RECENT_UNARCHIVE_MS = 2 * 60 * 1000;
 const POLL_INTERVAL_MS = 15 * 1000;
+const ASSIST_SCRAPE_LIMIT = 50;
 
 const settings = phoenix.settings.define({
   watchedChannels: {
@@ -64,6 +66,12 @@ const settings = phoenix.settings.define({
     description: "Optional HTTP/HTTPS endpoint (e.g. Chryypt-OS local webhook) that receives a JSON POST for each matched thread.",
     default: "",
   },
+  assistWebhookUrl: {
+    type: "text",
+    title: "AI assist webhook URL (reply-only)",
+    description: "Optional local webhook (e.g. Chryypt-OS) triggered ONLY when you reply in a thread under a watched channel. Scrapes recent messages for AI draft help.",
+    default: "",
+  },
   testWebhook: {
     type: "button",
     title: "Test webhook",
@@ -77,12 +85,15 @@ const channelMetaCache = loadChannelCache();
 const parentOfThread = new Map();
 const userCache = new Map();
 const seenCreated = new Set();
+const seenAssistMessages = new Set();
 const threadArchivedState = new Map();
 const lastUnarchiveStamp = new Map();
 const baselinedChannels = new Set();
 const removers = [];
 let unloaded = false;
 let pollingActive = false;
+let currentUserId = "";
+let currentUserPromise = null;
 
 // ---------------------------------------------------------------- helpers
 
@@ -262,6 +273,39 @@ function normalizeWebhookUrl(raw) {
   if (!trimmed) return "";
   if (!/^https?:\/\/\S+$/i.test(trimmed)) return null;
   return trimmed;
+}
+
+function getAssistWebhookUrl() {
+  const fromSetting = String(settings.assistWebhookUrl || "").trim();
+  if (fromSetting) return normalizeWebhookUrl(fromSetting);
+  if (phoenix.storage && typeof phoenix.storage.get === "function") {
+    try {
+      const stored = phoenix.storage.get(ASSIST_WEBHOOK_KEY);
+      if (typeof stored === "string" && stored.trim()) return normalizeWebhookUrl(stored);
+    } catch (err) {
+      // Ignore storage read errors.
+    }
+  }
+  return "";
+}
+
+async function resolveCurrentUserId() {
+  if (currentUserId) return currentUserId;
+  if (phoenix.user && phoenix.user.id) {
+    currentUserId = String(phoenix.user.id);
+    return currentUserId;
+  }
+  if (!currentUserPromise) {
+    currentUserPromise = apiGet("/users/@me", [401, 403])
+      .then((me) => {
+        if (me && me.id) currentUserId = String(me.id);
+        return currentUserId;
+      })
+      .finally(() => {
+        currentUserPromise = null;
+      });
+  }
+  return await currentUserPromise;
 }
 
 // ---------------------------------------------------------------- discord API
@@ -760,6 +804,117 @@ function onThreadListSync(payload) {
   }
 }
 
+function formatScrapedMessage(msg, ownerUserId) {
+  const authorId = String((msg && msg.author && msg.author.id) || "");
+  const attachments = Array.isArray(msg && msg.attachments)
+    ? msg.attachments.map((att) => ({
+        filename: String((att && att.filename) || ""),
+        content_type: String((att && att.content_type) || ""),
+        url: String((att && att.url) || ""),
+      }))
+    : [];
+  const embeds = Array.isArray(msg && msg.embeds)
+    ? msg.embeds.map((emb) => ({
+        title: String((emb && emb.title) || ""),
+        description: String((emb && emb.description) || "").slice(0, 500),
+        url: String((emb && emb.url) || ""),
+      }))
+    : [];
+  return {
+    id: String((msg && msg.id) || ""),
+    author_id: authorId,
+    author: displayName(msg && msg.author) || (authorId ? "user " + authorId : "unknown"),
+    is_owner: Boolean(ownerUserId && authorId === ownerUserId),
+    timestamp: String((msg && msg.timestamp) || ""),
+    content: String((msg && msg.content) || ""),
+    attachments: attachments,
+    embeds: embeds,
+  };
+}
+
+async function handleOwnerThreadReply(root) {
+  if (unloaded) return;
+  const assistUrl = getAssistWebhookUrl();
+  if (!assistUrl) {
+    if (assistUrl === null) {
+      plog("thread-watcher ignored invalid assistWebhookUrl (must start with http:// or https://)");
+    }
+    return;
+  }
+
+  const channelId = String(root.channel_id || "");
+  const authorId = String((root.author && root.author.id) || "");
+  const messageId = String(root.id || "");
+  if (!channelId || !authorId) return;
+
+  const meId = await resolveCurrentUserId();
+  if (unloaded || !meId || authorId !== meId) return;
+
+  const knownParent = parentOfThread.get(channelId);
+  if (knownParent && !isWatchedId(knownParent)) return;
+
+  const ch = await apiGet("/channels/" + channelId, [403, 404]);
+  if (unloaded || !ch || !ch.id) return;
+  if (THREAD_TYPES.indexOf(ch.type) === -1 || !ch.parent_id) return;
+
+  const parentId = String(ch.parent_id);
+  parentOfThread.set(String(ch.id), parentId);
+  capMap(parentOfThread, MAX_TRACKED);
+  if (!isWatchedId(parentId)) return;
+
+  if (messageId) {
+    if (seenAssistMessages.has(messageId)) return;
+    seenAssistMessages.add(messageId);
+    capSet(seenAssistMessages, MAX_TRACKED);
+  }
+
+  const appliedTags = Array.isArray(ch.applied_tags) ? ch.applied_tags.map((t) => String(t)) : [];
+  const guildId = String(ch.guild_id || root.guild_id || "");
+  const channelMeta = await getChannelMeta(parentId, appliedTags.length > 0, guildId);
+  if (unloaded) return;
+
+  const rawMessages = await apiGet(
+    "/channels/" + channelId + "/messages?limit=" + ASSIST_SCRAPE_LIMIT,
+    [403, 404]
+  );
+  if (unloaded) return;
+
+  const list = Array.isArray(rawMessages) ? rawMessages.slice().reverse() : [];
+  if (messageId && !list.some((m) => m && String(m.id) === messageId)) {
+    list.push(root);
+  }
+  const messages = list.map((m) => formatScrapedMessage(m, meId));
+  const resolvedTags = appliedTags.map((tagId) => channelMeta.tags[tagId]).filter(Boolean);
+  const resolvedGuildId = guildId || channelMeta.guildId || "";
+
+  await postWebhook(assistUrl, {
+    event: "thread_owner_reply",
+    plugin: "thread-watcher",
+    version: VERSION,
+    thread: {
+      id: channelId,
+      name: String(ch.name || "untitled thread"),
+      url: threadWebUrl(resolvedGuildId, channelId),
+      deep_link: threadDeepLink(resolvedGuildId, channelId),
+      owner_id: String(ch.owner_id || ""),
+      tags: resolvedTags,
+      applied_tag_ids: appliedTags,
+      created_at: String((ch.thread_metadata && ch.thread_metadata.create_timestamp) || ""),
+    },
+    channel: {
+      id: parentId,
+      name: channelMeta.name || parentId,
+    },
+    guild: {
+      id: resolvedGuildId,
+      name: channelMeta.guildName || "",
+    },
+    trigger_message: formatScrapedMessage(root, meId),
+    messages: messages,
+    timestamp: new Date().toISOString(),
+  });
+}
+
 function onMessageCreate(payload) {
   if (unloaded || !payload || typeof payload !== "object") return;
   const root = payload.d && typeof payload.d === "object" ? payload.d : payload;
@@ -780,6 +935,10 @@ function onMessageCreate(payload) {
         if (ch && ch.id) processDiscoveredThread(ch, false);
       });
     }
+    return;
+  }
+  if (root.channel_id && root.author && root.author.id && !isWatchedId(root.channel_id) && getAssistWebhookUrl() !== "") {
+    runBackground(() => handleOwnerThreadReply(root));
   }
 }
 
@@ -993,9 +1152,12 @@ if (typeof phoenix.onUnload === "function") {
     parentOfThread.clear();
     userCache.clear();
     seenCreated.clear();
+    seenAssistMessages.clear();
     threadArchivedState.clear();
     lastUnarchiveStamp.clear();
     baselinedChannels.clear();
+    currentUserId = "";
+    currentUserPromise = null;
   });
 }
 

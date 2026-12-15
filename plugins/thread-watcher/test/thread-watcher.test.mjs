@@ -34,6 +34,9 @@ function load(overrides = {}) {
   if (overrides.watchedIds) {
     storage.set("threadWatcher:watchedIds:v1", overrides.watchedIds);
   }
+  if (overrides.assistWebhookUrlStorage) {
+    storage.set("threadWatcher:assistWebhookUrl:v1", overrides.assistWebhookUrlStorage);
+  }
   const settings = {};
   const responses = {
     "/channels/555": {
@@ -55,6 +58,7 @@ function load(overrides = {}) {
     },
     "/guilds/99": { id: "99", name: "Nine Labs" },
     "/users/u1": { id: "u1", username: "sika", global_name: "Sika" },
+    "/users/@me": { id: "owner-1", username: "owner", global_name: "Owner" },
   };
   if (overrides.responses) Object.assign(responses, overrides.responses);
 
@@ -135,6 +139,7 @@ function load(overrides = {}) {
     },
   };
 
+  if (overrides.user) phoenix.user = overrides.user;
   if (overrides.omitOpenUrl) delete phoenix.ui.openUrl;
   if (overrides.omitFetch) delete phoenix.fetch;
 
@@ -160,6 +165,7 @@ test("registers settings, menu actions, /watch-channel command, and thread gatew
     "showToast",
     "notifySound",
     "webhookUrl",
+    "assistWebhookUrl",
     "testWebhook",
   ]) {
     assert.ok(key in app.calls.schema, "missing setting: " + key);
@@ -642,4 +648,150 @@ test("polling discovers new unjoined private threads after baseline without spam
   } finally {
     Date.now = realNow;
   }
+});
+
+test("assistWebhookUrl fires ONLY when owner replies in a watched thread, scraping chronological messages", async () => {
+  const app = load({
+    responses: {
+      "/channels/777": {
+        id: "777",
+        type: 12,
+        name: "ticket-freebuff-login",
+        parent_id: "555",
+        guild_id: "99",
+        owner_id: "u1",
+        applied_tags: ["tag-bug"],
+        thread_metadata: { archived: false, create_timestamp: "2026-12-15T12:00:00.000Z" },
+      },
+      "/channels/777/messages?limit=50": [
+        {
+          id: "m-owner-1",
+          channel_id: "777",
+          author: { id: "owner-1", username: "owner", global_name: "Owner" },
+          timestamp: "2026-12-15T12:05:00.000Z",
+          content: "Looking into this now",
+          attachments: [],
+          embeds: [],
+        },
+        {
+          id: "m-user-1",
+          channel_id: "777",
+          author: { id: "u1", username: "sika", global_name: "Sika" },
+          timestamp: "2026-12-15T12:01:00.000Z",
+          content: "Freebuff says auth expired",
+          attachments: [{ filename: "error.png", content_type: "image/png", url: "https://cdn.example/error.png" }],
+          embeds: [{ title: "Log", description: "401 Unauthorized", url: "https://docs.example/auth" }],
+        },
+      ],
+      "/channels/888-thread": {
+        id: "888-thread",
+        type: 11,
+        name: "unwatched-thread",
+        parent_id: "888",
+        guild_id: "99",
+      },
+    },
+  });
+  app.settings.watchedChannels = "555";
+  app.settings.assistWebhookUrl = "http://127.0.0.1:3773/api/channels/thread-watcher/assist";
+
+  // 1. New thread creation notifies desktop/toast, but must NOT trigger assistWebhookUrl.
+  app.emit("threadCreate", {
+    id: "777",
+    type: 12,
+    parent_id: "555",
+    guild_id: "99",
+    name: "ticket-freebuff-login",
+    owner_id: "u1",
+    newly_created: true,
+    applied_tags: ["tag-bug"],
+  });
+  await settle();
+  assert.equal(app.calls.notifications.length, 1);
+  assert.equal(app.calls.fetches.length, 0);
+
+  // 2. Non-owner reply in the watched thread must NOT trigger assistWebhookUrl.
+  app.emit("messageCreate", {
+    d: {
+      id: "m-user-2",
+      channel_id: "777",
+      author: { id: "u1", username: "sika", global_name: "Sika" },
+      content: "Still broken",
+      timestamp: "2026-12-15T12:02:00.000Z",
+    },
+  });
+  await settle();
+  assert.equal(app.calls.fetches.length, 0);
+
+  // 3. Owner reply in an unwatched thread must NOT trigger assistWebhookUrl.
+  app.emit("messageCreate", {
+    d: {
+      id: "m-unwatched-1",
+      channel_id: "888-thread",
+      author: { id: "owner-1", username: "owner", global_name: "Owner" },
+      content: "Hello",
+      timestamp: "2026-12-15T12:03:00.000Z",
+    },
+  });
+  await settle();
+  assert.equal(app.calls.fetches.length, 0);
+
+  // 4. Owner reply in watched thread triggers scrape + POST once (and caches /users/@me).
+  const ownerReply = {
+    d: {
+      id: "m-owner-1",
+      channel_id: "777",
+      guild_id: "99",
+      author: { id: "owner-1", username: "owner", global_name: "Owner" },
+      content: "Looking into this now",
+      timestamp: "2026-12-15T12:05:00.000Z",
+    },
+  };
+  app.emit("messageCreate", ownerReply);
+  app.emit("messageCreate", ownerReply);
+  await settle();
+
+  assert.equal(app.calls.fetches.length, 1);
+  assert.equal(app.calls.paths.filter((p) => p === "/users/@me").length, 1);
+  const req = app.calls.fetches[0];
+  assert.equal(req.url, "http://127.0.0.1:3773/api/channels/thread-watcher/assist");
+  assert.equal(req.init.body.event, "thread_owner_reply");
+  assert.equal(req.init.body.thread.id, "777");
+  assert.equal(req.init.body.thread.name, "ticket-freebuff-login");
+  assert.deepEqual(req.init.body.thread.tags, ["Bug"]);
+  assert.equal(req.init.body.channel.id, "555");
+  assert.equal(req.init.body.channel.name, "hardware-help");
+  assert.equal(req.init.body.messages.length, 2);
+  // Chronological order: user message first, owner reply second.
+  assert.equal(req.init.body.messages[0].id, "m-user-1");
+  assert.equal(req.init.body.messages[0].is_owner, false);
+  assert.equal(req.init.body.messages[0].attachments[0].filename, "error.png");
+  assert.equal(req.init.body.messages[0].embeds[0].title, "Log");
+  assert.equal(req.init.body.messages[1].id, "m-owner-1");
+  assert.equal(req.init.body.messages[1].is_owner, true);
+});
+
+test("assistWebhookUrl supports phoenix.user shortcut and storage fallback", async () => {
+  const app = load({
+    user: { id: "owner-direct" },
+    watchedIds: ["555"],
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    responses: {
+      "/channels/777/messages?limit=50": [],
+    },
+  });
+
+  app.emit("messageCreate", {
+    id: "m-owner-direct",
+    channel_id: "777",
+    author: { id: "owner-direct", global_name: "Owner" },
+    content: "Checking",
+    timestamp: "2026-12-15T12:10:00.000Z",
+  });
+  await settle();
+
+  assert.equal(app.calls.fetches.length, 1);
+  assert.equal(app.calls.paths.filter((p) => p === "/users/@me").length, 0);
+  assert.equal(app.calls.fetches[0].init.body.messages.length, 1);
+  assert.equal(app.calls.fetches[0].init.body.messages[0].id, "m-owner-direct");
 });
