@@ -2,7 +2,7 @@
   "name": "sunbird-plugins",
   "version": "0.1.0",
   "private": true,
-  "description": "Ry0x7's Sunbird (Discord Phoenix) plugin library: forum-brain and thread-favorites",
+  "description": "Ry0x7's Sunbird (Discord Phoenix) plugin library: forum-brain, thread-favorites, and thread-watcher",
   "scripts": {
     "test": "node --test"
   }
