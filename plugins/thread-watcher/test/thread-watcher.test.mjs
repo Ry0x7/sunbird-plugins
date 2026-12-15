@@ -37,6 +37,9 @@ function load(overrides = {}) {
   if (overrides.assistWebhookUrlStorage) {
     storage.set("threadWatcher:assistWebhookUrl:v1", overrides.assistWebhookUrlStorage);
   }
+  if (overrides.assistTargetChannelIdStorage) {
+    storage.set("threadWatcher:assistTargetChannelId:v1", overrides.assistTargetChannelIdStorage);
+  }
   const settings = {};
   const responses = {
     "/channels/555": {
@@ -167,6 +170,7 @@ test("registers settings, menu actions, /watch-channel command, and thread gatew
     "webhookUrl",
     "assistWebhookUrl",
     "syncThreads",
+    "assistTargetChannelId",
     "testWebhook",
   ]) {
     assert.ok(key in app.calls.schema, "missing setting: " + key);
@@ -796,6 +800,42 @@ test("assistWebhookUrl supports phoenix.user shortcut and storage fallback", asy
   assert.equal(app.calls.paths.filter((p) => p === "/users/@me").length, 0);
   assert.equal(app.calls.fetches[0].init.body.messages.length, 1);
   assert.equal(app.calls.fetches[0].init.body.messages[0].id, "m-owner-direct");
+  assert.equal("target_channel_id" in app.calls.fetches[0].init.body, false);
+});
+
+test("assistTargetChannelId includes target_channel_id from setting or storage fallback", async () => {
+  const fromStorage = load({
+    user: { id: "owner-direct" },
+    watchedIds: ["555"],
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    assistTargetChannelIdStorage: "1582496400409759884",
+    responses: {
+      "/channels/777/messages?limit=50": [],
+    },
+  });
+
+  fromStorage.emit("messageCreate", {
+    id: "m-target-storage",
+    channel_id: "777",
+    author: { id: "owner-direct", global_name: "Owner" },
+    content: "Checking",
+    timestamp: "2026-12-15T12:11:00.000Z",
+  });
+  await settle();
+  assert.equal(fromStorage.calls.fetches.length, 1);
+  assert.equal(fromStorage.calls.fetches[0].init.body.target_channel_id, "1582496400409759884");
+
+  fromStorage.settings.assistTargetChannelId = "<#1582496400409759999>";
+  fromStorage.emit("messageCreate", {
+    id: "m-target-setting",
+    channel_id: "777",
+    author: { id: "owner-direct", global_name: "Owner" },
+    content: "Checking again",
+    timestamp: "2026-12-15T12:12:00.000Z",
+  });
+  await settle();
+  assert.equal(fromStorage.calls.fetches.length, 2);
+  assert.equal(fromStorage.calls.fetches[1].init.body.target_channel_id, "1582496400409759999");
 });
 
 const ASSIST_URL = "http://127.0.0.1:3773/api/channels/thread-watcher/assist";

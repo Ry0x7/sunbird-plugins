@@ -9,6 +9,7 @@ const VERSION = "0.1.2";
 const STORE_KEY = "threadWatcher:channels:v1";
 const WATCHED_KEY = "threadWatcher:watchedIds:v1";
 const ASSIST_WEBHOOK_KEY = "threadWatcher:assistWebhookUrl:v1";
+const ASSIST_TARGET_CHANNEL_KEY = "threadWatcher:assistTargetChannelId:v1";
 const THREAD_TYPES = [11, 12];
 const MAX_TRACKED = 500;
 const STALE_CREATE_MS = 5 * 60 * 1000;
@@ -86,6 +87,12 @@ const settings = phoenix.settings.define({
     title: "Sync joined threads to Chryypt-OS",
     description: "Needs the AI assist webhook URL on a loopback host. Sends the last 50 messages of threads you have joined under watched channels to the local server so your agent can read them. Turn off to stop sending.",
     default: true,
+  },
+  assistTargetChannelId: {
+    type: "text",
+    title: "AI assist target channel ID (optional)",
+    description: "Optional Discord channel ID to receive AI assist drafts instead of DMs.",
+    default: "",
   },
   testWebhook: {
     type: "button",
@@ -301,6 +308,22 @@ function getAssistWebhookUrl() {
     try {
       const stored = phoenix.storage.get(ASSIST_WEBHOOK_KEY);
       if (typeof stored === "string" && stored.trim()) return normalizeWebhookUrl(stored);
+    } catch (err) {
+      // Ignore storage read errors.
+    }
+  }
+  return "";
+}
+
+function getAssistTargetChannelId() {
+  const fromSetting = String(settings.assistTargetChannelId || "").trim();
+  if (fromSetting) return fromSetting.replace(/^<#(\d+)>$/, "$1");
+  if (phoenix.storage && typeof phoenix.storage.get === "function") {
+    try {
+      const stored = phoenix.storage.get(ASSIST_TARGET_CHANNEL_KEY);
+      if (typeof stored === "string" && stored.trim()) {
+        return stored.trim().replace(/^<#(\d+)>$/, "$1");
+      }
     } catch (err) {
       // Ignore storage read errors.
     }
@@ -937,7 +960,8 @@ async function handleOwnerThreadReply(root) {
   const resolvedTags = appliedTags.map((tagId) => channelMeta.tags[tagId]).filter(Boolean);
   const resolvedGuildId = guildId || channelMeta.guildId || "";
 
-  await postWebhook(assistUrl, {
+  const targetChannelId = getAssistTargetChannelId();
+  const assistPayload = {
     event: "thread_owner_reply",
     plugin: "thread-watcher",
     version: VERSION,
@@ -963,7 +987,9 @@ async function handleOwnerThreadReply(root) {
     messages: messages,
     bot_messages: botMessages,
     timestamp: new Date().toISOString(),
-  });
+  };
+  if (targetChannelId) assistPayload.target_channel_id = targetChannelId;
+  await postWebhook(assistUrl, assistPayload);
 }
 
 // ---------------------------------------------------------------- thread sync
