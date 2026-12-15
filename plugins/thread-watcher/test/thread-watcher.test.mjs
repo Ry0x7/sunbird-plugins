@@ -166,10 +166,12 @@ test("registers settings, menu actions, /watch-channel command, and thread gatew
     "notifySound",
     "webhookUrl",
     "assistWebhookUrl",
+    "syncThreads",
     "testWebhook",
   ]) {
     assert.ok(key in app.calls.schema, "missing setting: " + key);
   }
+  assert.equal(app.calls.schema.syncThreads.default, true);
   assert.equal(app.calls.menuActions.length, 2);
   assert.equal(app.calls.commands.length, 1);
   assert.equal(app.calls.commands[0].name, "watch-channel");
@@ -794,4 +796,184 @@ test("assistWebhookUrl supports phoenix.user shortcut and storage fallback", asy
   assert.equal(app.calls.paths.filter((p) => p === "/users/@me").length, 0);
   assert.equal(app.calls.fetches[0].init.body.messages.length, 1);
   assert.equal(app.calls.fetches[0].init.body.messages[0].id, "m-owner-direct");
+});
+
+const ASSIST_URL = "http://127.0.0.1:3773/api/channels/thread-watcher/assist";
+const SYNC_URL = "http://127.0.0.1:3773/api/channels/thread-watcher/sync";
+
+function syncFixture({ hinted = true, assistUrl = ASSIST_URL, ...rest } = {}) {
+  const thread = {
+    id: "777",
+    type: 12,
+    name: "ticket-freebuff-login",
+    parent_id: "555",
+    guild_id: "99",
+    owner_id: "u1",
+    applied_tags: ["tag-bug"],
+    thread_metadata: { archived: false, create_timestamp: "2026-12-15T12:00:00.000Z" },
+  };
+  const messages = [
+    {
+      id: "m2",
+      author: { id: "owner-1", username: "owner", global_name: "Owner" },
+      timestamp: "2026-12-15T12:05:00.000Z",
+      content: "Looking into this now",
+    },
+    {
+      id: "m1",
+      author: { id: "u1", username: "sika", global_name: "Sika" },
+      timestamp: "2026-12-15T12:01:00.000Z",
+      content: "Freebuff says auth expired",
+      attachments: [{ filename: "error.png", content_type: "image/png", url: "https://cdn.example/error.png" }],
+    },
+  ];
+  const app = load({
+    user: { id: "owner-1" },
+    watchedIds: ["555"],
+    ...(assistUrl ? { assistWebhookUrlStorage: assistUrl } : {}),
+    responses: {
+      "/channels/777": thread,
+      "/channels/777/messages?limit=50": messages,
+      "/guilds/99/threads/active": { threads: [thread], members: hinted ? [{ id: "777", user_id: "owner-1" }] : [] },
+    },
+    ...rest,
+  });
+  const posts = () => app.calls.fetches.filter((f) => f.url === SYNC_URL);
+  return { app, thread, messages, posts };
+}
+
+const burst = { d: { id: "m3", channel_id: "777", author: { id: "u1", global_name: "Sika" }, content: "ping" } };
+
+test("thread sync posts a joined thread snapshot without author or owner ids", async () => {
+  const { app, posts } = syncFixture();
+  await settle(20);
+
+  assert.equal(posts().length, 1);
+  const body = posts()[0].init.body;
+  assert.equal(body.event, "thread_snapshot");
+  assert.equal(body.thread.id, "777");
+  assert.equal(body.thread.name, "ticket-freebuff-login");
+  assert.equal(body.thread.archived, false);
+  assert.deepEqual(body.thread.tags, ["Bug"]);
+  assert.equal(body.thread.last_activity, "2026-12-15T12:05:00.000Z");
+  assert.equal(body.channel.name, "hardware-help");
+  assert.equal(body.guild.name, "Nine Labs");
+  assert.deepEqual(body.messages.map((m) => m.id), ["m1", "m2"]);
+  assert.equal(body.messages[0].attachments[0].filename, "error.png");
+  assert.equal(body.messages[1].is_owner, true);
+  assert.ok(!/author_id|owner_id|owner-1|"u1"/.test(JSON.stringify(body)));
+  assert.ok(!app.calls.paths.includes("/channels/777/thread-members/@me"));
+});
+
+test("thread sync skips threads the owner has not joined and does not re-check them", async () => {
+  const { app, posts } = syncFixture({ hinted: false });
+  await settle(20);
+  assert.equal(posts().length, 0);
+  assert.equal(app.calls.paths.filter((p) => p === "/channels/777/thread-members/@me").length, 1);
+
+  app.emit("messageCreate", burst);
+  await settle(20);
+  assert.equal(posts().length, 0);
+  assert.equal(app.calls.paths.filter((p) => p === "/channels/777/thread-members/@me").length, 1);
+  assert.ok(!app.calls.paths.some((p) => p.includes("/messages")));
+});
+
+test("thread sync falls back to the thread-members check and dedupes by newest message id", async () => {
+  const { app, messages, posts } = syncFixture({ hinted: false });
+  app.phoenix.discord.get = ((get) => async (path) =>
+    path === "/channels/777/thread-members/@me" ? { status: 200, json: async () => ({ id: "777" }) } : get(path))(
+    app.phoenix.discord.get
+  );
+  await settle(20);
+  assert.equal(posts().length, 1);
+
+  app.emit("messageCreate", burst);
+  await settle(20);
+  assert.equal(posts().length, 1, "same newest message id must not be re-sent");
+
+  messages.unshift({ id: "m3", author: { id: "u1", global_name: "Sika" }, timestamp: "2026-12-15T12:09:00.000Z", content: "ping" });
+  app.emit("messageCreate", burst);
+  await settle(20);
+  assert.equal(posts().length, 2);
+  assert.deepEqual(posts()[1].init.body.messages.map((m) => m.id), ["m1", "m2", "m3"]);
+});
+
+test("thread sync debounces bursts of messages per thread", async () => {
+  const gates = [];
+  const { app, messages, posts } = syncFixture({ sleep: () => new Promise((resolve) => gates.push(resolve)) });
+  await settle(20);
+  assert.equal(posts().length, 1);
+
+  messages.unshift({ id: "m3", author: { id: "u1", global_name: "Sika" }, timestamp: "2026-12-15T12:09:00.000Z", content: "ping" });
+  for (let i = 0; i < 3; i += 1) app.emit("messageCreate", burst);
+  await settle(20);
+  assert.equal(posts().length, 1, "nothing is sent while the debounce window is open");
+
+  gates.splice(0).forEach((release) => release());
+  await settle(20);
+  assert.equal(posts().length, 2);
+});
+
+test("thread sync sends one final archived snapshot and then stops refreshing it", async () => {
+  const { app, thread, posts } = syncFixture();
+  await settle(20);
+  thread.thread_metadata.archived = true;
+  const update = { id: "777", type: 12, parent_id: "555", guild_id: "99", name: thread.name, thread_metadata: { archived: true } };
+
+  app.emit("threadUpdate", update);
+  await settle(20);
+  assert.equal(posts().length, 2);
+  assert.equal(posts()[1].init.body.thread.archived, true);
+
+  app.emit("threadUpdate", update);
+  await settle(20);
+  assert.equal(posts().length, 2);
+});
+
+test("thread sync marks THREAD_LIST_SYNC members as joined", async () => {
+  const { app, thread, posts } = syncFixture({ hinted: false });
+  await settle(20);
+  assert.equal(posts().length, 0);
+
+  app.emit("threadListSync", { d: { threads: [thread], members: [{ id: "777", user_id: "owner-1" }] } });
+  await settle(20);
+  assert.equal(posts().length, 1);
+  assert.equal(app.calls.paths.filter((p) => p === "/channels/777/thread-members/@me").length, 1);
+});
+
+test("thread sync honors the off switch and only targets loopback hosts", async () => {
+  const off = syncFixture();
+  off.app.settings.syncThreads = false;
+  await settle(20);
+  off.app.emit("messageCreate", burst);
+  await settle(20);
+  assert.equal(off.posts().length, 0);
+  assert.ok(!off.app.calls.paths.some((p) => p.includes("/messages")));
+
+  for (const assistUrl of ["https://example.com/api/channels/thread-watcher/assist", ""]) {
+    const other = syncFixture({ assistUrl });
+    await settle(20);
+    assert.equal(other.app.calls.fetches.length, 0);
+    assert.ok(!other.app.calls.paths.some((p) => p.includes("/messages")));
+  }
+});
+
+test("thread sync retries a failed POST and caps the snapshot size", async () => {
+  const failing = syncFixture({ fetchStatus: 500 });
+  await settle(20);
+  failing.app.emit("messageCreate", burst);
+  await settle(20);
+  assert.equal(failing.posts().length, 2, "a failed POST is not recorded as sent");
+
+  const big = syncFixture();
+  big.messages.splice(
+    0,
+    big.messages.length,
+    ...Array.from({ length: 50 }, (_, i) => ({ id: "m" + (50 - i), author: { id: "u1", global_name: "Sika" }, content: "x".repeat(30000) }))
+  );
+  await settle(20);
+  const body = big.posts()[0].init.body;
+  assert.ok(JSON.stringify(body).length <= 900 * 1024);
+  assert.ok(body.messages.length < 50);
+  assert.equal(body.messages[body.messages.length - 1].id, "m50");
 });
