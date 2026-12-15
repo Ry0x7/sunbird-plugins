@@ -286,9 +286,13 @@ test("export-forum exports every thread with hydrated, AI-readable markdown", as
   assert.match(md, /- embed: Coil docs · https:\/\/example\.com\/coil/);
   assert.match(md, /\*reactions: 👍 ×2 · :blobwave: ×1\*/);
   assert.ok(
-    md.indexOf("The noise started") < md.indexOf("I logged this thread.") &&
-      md.indexOf("I logged this thread.") < md.indexOf("Ping @Sika"),
-    "messages render in chronological order"
+    md.indexOf("The noise started") < md.indexOf("Ping @Sika"),
+    "human messages render in chronological order"
+  );
+  assert.ok(
+    md.indexOf("### Bot / Automated Context") > md.indexOf("Ping @Sika") &&
+      md.indexOf("I logged this thread.") > md.indexOf("### Bot / Automated Context"),
+    "bot messages render in a separate Bot / Automated Context section"
   );
 
   assert.equal(env.storageMap.get("lastExport:777"), "900");
@@ -617,6 +621,51 @@ test("empty /channels/{id}/threads response does not skip fallback discovery", a
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
   assert.equal(env.posts.length, 1);
   assert.ok(env.posts[0].body.path.endsWith("_777.md"));
+});
+
+test("bot-opened forum thread attributes thread_author to human requester and separates bot context", async () => {
+  const BOT_STARTER = {
+    id: "701",
+    type: 0,
+    author: CARL,
+    content: "Ticket #42 opened. Project: https://example.com/proj",
+    timestamp: "2026-12-01T09:59:00.000+00:00",
+    edited_timestamp: null,
+    attachments: [],
+    embeds: [{ type: "rich", title: "Ticket Meta", description: "Error code: E_AUTH_401" }],
+    reactions: [],
+  };
+  const env = loadPlugin({
+    route(pathname, params) {
+      if (pathname === "/channels/555/threads") return { threads: [{ ...T1, owner_id: CARL.id }], has_more: false, members: [] };
+      if (pathname === "/channels/777/messages") {
+        return params.get("limit") === "1" ? [M3] : [M3, M1, BOT_STARTER];
+      }
+      return undefined;
+    },
+  });
+  env.settingsValues.chryyptUrl = "http://127.0.0.1:3773";
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+
+  const receiverPost = env.posts.find((p) => p.url === "http://127.0.0.1:8787/thread");
+  const md = receiverPost.body.content;
+  assert.match(md, /^thread_author: "Sika"$/m, "bot starter must never be attributed as thread_author");
+  assert.match(md, /by \*\*Sika\*\*\./);
+  assert.ok(md.includes("### Bot / Automated Context"));
+  assert.ok(md.indexOf("The noise started") < md.indexOf("### Bot / Automated Context"));
+  assert.ok(md.indexOf("Ticket #42 opened") > md.indexOf("### Bot / Automated Context"));
+
+  const snap = env.posts.find((p) => p.url === "http://127.0.0.1:3773/api/channels/forum-brain/sync").body;
+  assert.deepEqual(
+    Array.from(snap.messages, (m) => [m.id, m.author_is_bot, m.role]),
+    [
+      ["701", true, "bot"],
+      ["700", false, "requester"],
+      ["900", false, "staff_or_other"],
+    ]
+  );
+  assert.deepEqual(Array.from(snap.bot_messages, (m) => m.id), ["701"]);
+  assert.ok(!/author_id|owner_id|"700111"|"700222"|"700999"/.test(JSON.stringify(snap)));
 });
 
 test("channel menu action accepts ctx.id when ctx.channelId is absent and unload cleans up UI actions", async () => {

@@ -977,3 +977,44 @@ test("thread sync retries a failed POST and caps the snapshot size", async () =>
   assert.ok(body.messages.length < 50);
   assert.equal(body.messages[body.messages.length - 1].id, "m50");
 });
+
+test("bot-opened ticket thread tags requester vs bot vs staff and surfaces bot_messages without leaking ids", async () => {
+  const { app, thread, messages, posts } = syncFixture();
+  thread.owner_id = "bot-1";
+  messages.splice(
+    0,
+    messages.length,
+    {
+      id: "m3",
+      author: { id: "owner-1", username: "owner", global_name: "Owner" },
+      timestamp: "2026-12-15T12:05:00.000Z",
+      content: "Looking into this now",
+    },
+    {
+      id: "m2",
+      author: { id: "u1", username: "sika", global_name: "Sika" },
+      timestamp: "2026-12-15T12:02:00.000Z",
+      content: "Freebuff says auth expired",
+    },
+    {
+      id: "m1",
+      author: { id: "bot-1", username: "TicketBot", bot: true },
+      timestamp: "2026-12-15T12:00:00.000Z",
+      content: "Ticket #99 created. Error: E_TOKEN_401",
+    }
+  );
+  await settle(20);
+
+  assert.equal(posts().length, 1);
+  const body = posts()[0].init.body;
+  assert.deepEqual(
+    body.messages.map((m) => [m.id, m.author_is_bot, m.role, m.is_owner]),
+    [
+      ["m1", true, "bot", false],
+      ["m2", false, "requester", false],
+      ["m3", false, "staff_or_other", true],
+    ]
+  );
+  assert.deepEqual(body.bot_messages.map((m) => m.id), ["m1"]);
+  assert.ok(!/author_id|owner_id|owner-1|"u1"|"bot-1"/.test(JSON.stringify(body)));
+});
