@@ -713,7 +713,7 @@ test("assistWebhookUrl fires ONLY when owner replies in a watched thread, scrapi
           timestamp: "2026-12-15T12:01:00.000Z",
           content: "Freebuff says auth expired",
           attachments: [{ filename: "error.png", content_type: "image/png", url: "https://cdn.example/error.png" }],
-          embeds: [{ title: "Log", description: "401 Unauthorized", url: "https://docs.example/auth" }],
+          embeds: [{ title: "Log", description: "401 Unauthorized", url: "https://docs.example/auth", fields: [{ name: "Issue", value: "Login loop" }] }],
         },
       ],
       "/channels/888-thread": {
@@ -821,6 +821,7 @@ test("assistWebhookUrl fires ONLY when owner replies in a watched thread, scrapi
   assert.equal(req.init.body.messages[0].is_owner, false);
   assert.equal(req.init.body.messages[0].attachments[0].filename, "error.png");
   assert.equal(req.init.body.messages[0].embeds[0].title, "Log");
+  assert.equal(req.init.body.messages[0].content, "Freebuff says auth expired | Log | 401 Unauthorized | Issue: Login loop");
   assert.equal(req.init.body.messages[1].id, "m-owner-1");
   assert.equal(req.init.body.messages[1].is_owner, true);
 });
