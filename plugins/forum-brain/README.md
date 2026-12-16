@@ -113,4 +113,4 @@ node --test
 
 ## License
 
-[MIT](LICENSE)
+[MIT](../../LICENSE)

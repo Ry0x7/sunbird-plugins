@@ -53,4 +53,4 @@ npm test
 
 ## License
 
-[MIT](LICENSE). Not affiliated with Discord.
+[MIT](../../LICENSE). Not affiliated with Discord.
