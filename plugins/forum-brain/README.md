@@ -3,8 +3,9 @@
 > Part of the [sunbird-plugins library](../../README.md). Install it from the library index below; the old standalone `sunbird-forum-brain` repo is being retired in its favor.
 
 A [Sunbird](https://github.com/sunbird-tools/sunbird) plugin that exports Discord forum
-threads as AI-readable Markdown, plus a tiny local receiver that writes the files wherever
-your brain system lives (an Obsidian vault, a RAG corpus, or a plain folder).
+threads directly to Chryypt-OS (`/api/channels/forum-brain/sync`), and optionally writes
+AI-readable Markdown files via a tiny local receiver (`receiver/brain-receiver.mjs`) for
+an Obsidian vault, a RAG corpus, or a plain folder.
 
 Built for feeding an AI brain: every thread becomes one Markdown file with a YAML
 frontmatter header, hydrated mentions, and a clean chronological transcript that language
@@ -14,37 +15,38 @@ models parse without any cleanup.
 
 | Piece | What it is |
 |---|---|
-| `plugin/forum-brain.js` | The Sunbird plugin. Single file, installs via **+ File**, no build step. |
-| `receiver/brain-receiver.mjs` | A zero-dependency Node server on `127.0.0.1` that writes the exported files. |
+| `plugin/forum-brain.js` | The Sunbird plugin. Single file, installs via **+ File**, no build step. Defaults to direct Chryypt-OS sync at `http://127.0.0.1:3773`. |
+| `receiver/brain-receiver.mjs` | Optional zero-dependency Node server on `127.0.0.1` that writes exported Markdown files to disk. |
 | `test/forum-brain.test.mjs` | Full flow tests against a mocked `phoenix` API and fixture Discord data. |
 
 ```
 Discord Phoenix ──phoenix.discord──> forum threads + messages
        │
-   forum-brain.js  formats Markdown, POSTs to localhost
+   forum-brain.js  formats snapshot + Markdown, POSTs to localhost
        │
-brain-receiver.mjs  writes  <root>/<guild>/<channel>/<date>_<thread>_<id>.md
-       │
-   your brain system  (Obsidian inbox, RAG corpus, LLM distillation)
+       ├──> Chryypt-OS (/api/channels/forum-brain/sync)  persists & trains knowledge (default)
+       └──> brain-receiver.mjs (/thread, optional)       writes <root>/<guild>/<channel>/<date>_<thread>_<id>.md
 ```
 
 ## Setup
 
-**1. Start the receiver** (Node 18+, no dependencies). Point `--root` at the folder your
-brain ingests from, for example an Obsidian vault's inbox:
+**1. Install the plugin.** In Discord Phoenix: Settings -> Sunbird -> Plugins -> **+ File**
+and pick `plugin/forum-brain.js`. Or add the library repository (Repositories -> + URL):
+`https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/index.json`
+then install `forum-brain` from the list. It starts right away and points at
+`http://127.0.0.1:3773` by default.
+
+**2. Check the connection.** On the plugin's settings page press **Test Chryypt-OS**. You
+should see "Chryypt-OS is up".
+
+**3. Optional local Markdown files.** If you also want `.md` files written to disk, start
+the receiver (Node 18+, no dependencies) pointing `--root` at your vault/corpus folder,
+then set **Receiver URL (optional)** to `http://127.0.0.1:8787`:
 
 ```bash
 node receiver/brain-receiver.mjs --root "C:/path/to/vault/00 Inbox/Discord Forums"
 # optional: --port 8787 --host 127.0.0.1
 ```
-
-**2. Install the plugin.** In Discord Phoenix: Settings -> Sunbird -> Plugins -> **+ File**
-and pick `plugin/forum-brain.js`. Or add the library repository (Repositories -> + URL):
-`https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/index.json`
-then install `forum-brain` from the list. It starts right away.
-
-**3. Check the connection.** On the plugin's settings page press **Test receiver**. You
-should see "Receiver is up".
 
 The plugin declares two permissions, and only these:
 
@@ -70,13 +72,15 @@ finish with an OS notification.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Receiver URL | `http://127.0.0.1:8787` | Where the receiver listens. Leave blank to export only to Chryypt-OS. |
-| Chryypt-OS server URL | empty | Optional loopback Chryypt-OS server URL (e.g. `http://127.0.0.1:3773`). Exported threads are also pushed to `/api/channels/forum-brain/sync` so Nod can read them directly. Non-loopback hosts are ignored. |
-| Sync exported threads to Chryypt-OS | on | Push a snapshot (last 50 messages, no user IDs or tokens) of each exported thread to the loopback Chryypt-OS server. Turn off to stop sending. |
+| Chryypt-OS server URL | `http://127.0.0.1:3773` | Loopback Chryypt-OS server URL. Exported threads push directly to `/api/channels/forum-brain/sync` so Chryypt-OS persists them and trains Freebuff knowledge. Non-loopback hosts are ignored. |
+| Sync exported threads to Chryypt-OS | on | Push a snapshot (last 50 messages, no user IDs or tokens) of each exported thread directly to the loopback Chryypt-OS server. Turn off to stop sending. |
+| Receiver URL (optional) | empty | Optional local `brain-receiver.mjs` URL (e.g. `http://127.0.0.1:8787`) if you also want `.md` files written to disk. |
 | Include bot messages | on | Off skips bot/webhook messages entirely. |
 | Include reactions | on | Adds a compact `*reactions: ...*` line. |
-| Skip unchanged threads | on | Bulk runs skip threads with no new messages since the last export, so re-running a backfill only fetches what changed. A thread whose Chryypt-OS sync failed is retried on the next run. Turn it off once to force a full re-export. |
+| Skip unchanged threads | on | Bulk runs skip threads with no new messages since the last export/sync to each target (`lastExport:` and `lastChryyptSync:` are tracked separately). A failed Chryypt-OS sync is retried on the next run. Turn off once to force a full re-export. |
 | Delay between API calls | 150 ms | Throttle for staying under Discord rate limits. Raise it if you are in many guilds. |
+| Test Chryypt-OS | button | Sends a `forum_brain_test` check to Chryypt-OS and reports stored thread count. |
+| Test receiver | button | Checks `/health` on your optional local Markdown receiver. |
 
 ### When things go wrong
 

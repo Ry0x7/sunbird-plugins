@@ -35,4 +35,11 @@ test("header carries description, version and author Sunbird shows at install", 
   for (const key of ["description", "version", "author"]) {
     assert.ok(header.some((l) => l.startsWith("// @" + key + " ")), "missing @​" + key);
   }
+  const headerVersion = header
+    .find((l) => l.startsWith("// @version "))
+    ?.replace(/^\/\/ @version\s+/, "")
+    .trim();
+  const runtimeMatch = source.match(/^const PLUGIN_VERSION = "forum-brain ([^"]+)";$/m);
+  assert.ok(runtimeMatch, "const PLUGIN_VERSION must be declared");
+  assert.equal(headerVersion, runtimeMatch[1], "@version header must match PLUGIN_VERSION");
 });
