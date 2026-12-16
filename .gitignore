@@ -1,7 +1,5 @@
 node_modules/
 .recon/
-HANDOFF.md
-docs/REA_*.md
 forum-exports/
 *.log
 .DS_Store
