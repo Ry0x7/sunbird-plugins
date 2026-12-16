@@ -37,6 +37,9 @@ function load(overrides = {}) {
   if (overrides.assistWebhookUrlStorage) {
     storage.set("threadWatcher:assistWebhookUrl:v1", overrides.assistWebhookUrlStorage);
   }
+  if (overrides.assistTargetChannelIdStorage) {
+    storage.set("threadWatcher:assistTargetChannelId:v1", overrides.assistTargetChannelIdStorage);
+  }
   const settings = {};
   const responses = {
     "/channels/555": {
@@ -167,14 +170,18 @@ test("registers settings, menu actions, /watch-channel command, and thread gatew
     "webhookUrl",
     "assistWebhookUrl",
     "syncThreads",
+    "autoAssistOnReply",
+    "assistTargetChannelId",
     "testWebhook",
   ]) {
     assert.ok(key in app.calls.schema, "missing setting: " + key);
   }
   assert.equal(app.calls.schema.syncThreads.default, true);
-  assert.equal(app.calls.menuActions.length, 2);
-  assert.equal(app.calls.commands.length, 1);
-  assert.equal(app.calls.commands[0].name, "watch-channel");
+  assert.equal(app.settings.autoAssistOnReply, false);
+  assert.equal(app.calls.menuActions.length, 3);
+  assert.ok(app.calls.menuActions.some((a) => a.target === "channel" && a.label === "Assist with this thread"));
+  assert.equal(app.calls.commands.length, 2);
+  assert.deepEqual(app.calls.commands.map((c) => c.name), ["watch-channel", "assist-thread"]);
   const listened = app.calls.events.map((e) => e.signal.name).sort();
   assert.deepEqual(listened, ["messageCreate", "threadCreate", "threadListSync", "threadUpdate"]);
 });
@@ -509,7 +516,7 @@ test("unload removes menu actions and suppresses subsequent gateway alerts", asy
   app.settings.watchedChannels = "555";
   app.calls.unload();
 
-  assert.equal(app.calls.removed.length, 2);
+  assert.equal(app.calls.removed.length, 3);
   app.emit("threadCreate", {
     id: "t400",
     parent_id: "555",
@@ -697,6 +704,22 @@ test("assistWebhookUrl fires ONLY when owner replies in a watched thread, scrapi
   app.settings.watchedChannels = "555";
   app.settings.assistWebhookUrl = "http://127.0.0.1:3773/api/channels/thread-watcher/assist";
 
+  // 0. By default (autoAssistOnReply = false), owner reply must NOT auto-fire assistWebhookUrl.
+  app.emit("messageCreate", {
+    d: {
+      id: "m-owner-default-off",
+      channel_id: "777",
+      guild_id: "99",
+      author: { id: "owner-1", username: "owner", global_name: "Owner" },
+      content: "Should not auto-assist",
+      timestamp: "2026-12-15T12:04:00.000Z",
+    },
+  });
+  await settle();
+  assert.equal(app.calls.fetches.length, 0);
+
+  app.settings.autoAssistOnReply = true;
+
   // 1. New thread creation notifies desktop/toast, but must NOT trigger assistWebhookUrl.
   app.emit("threadCreate", {
     id: "777",
@@ -782,6 +805,7 @@ test("assistWebhookUrl supports phoenix.user shortcut and storage fallback", asy
       "/channels/777/messages?limit=50": [],
     },
   });
+  app.settings.autoAssistOnReply = true;
 
   app.emit("messageCreate", {
     id: "m-owner-direct",
@@ -796,6 +820,43 @@ test("assistWebhookUrl supports phoenix.user shortcut and storage fallback", asy
   assert.equal(app.calls.paths.filter((p) => p === "/users/@me").length, 0);
   assert.equal(app.calls.fetches[0].init.body.messages.length, 1);
   assert.equal(app.calls.fetches[0].init.body.messages[0].id, "m-owner-direct");
+  assert.equal("target_channel_id" in app.calls.fetches[0].init.body, false);
+});
+
+test("assistTargetChannelId includes target_channel_id from setting or storage fallback", async () => {
+  const fromStorage = load({
+    user: { id: "owner-direct" },
+    watchedIds: ["555"],
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    assistTargetChannelIdStorage: "1582496400409759884",
+    responses: {
+      "/channels/777/messages?limit=50": [],
+    },
+  });
+  fromStorage.settings.autoAssistOnReply = true;
+
+  fromStorage.emit("messageCreate", {
+    id: "m-target-storage",
+    channel_id: "777",
+    author: { id: "owner-direct", global_name: "Owner" },
+    content: "Checking",
+    timestamp: "2026-12-15T12:11:00.000Z",
+  });
+  await settle();
+  assert.equal(fromStorage.calls.fetches.length, 1);
+  assert.equal(fromStorage.calls.fetches[0].init.body.target_channel_id, "1582496400409759884");
+
+  fromStorage.settings.assistTargetChannelId = "<#1582496400409759999>";
+  fromStorage.emit("messageCreate", {
+    id: "m-target-setting",
+    channel_id: "777",
+    author: { id: "owner-direct", global_name: "Owner" },
+    content: "Checking again",
+    timestamp: "2026-12-15T12:12:00.000Z",
+  });
+  await settle();
+  assert.equal(fromStorage.calls.fetches.length, 2);
+  assert.equal(fromStorage.calls.fetches[1].init.body.target_channel_id, "1582496400409759999");
 });
 
 const ASSIST_URL = "http://127.0.0.1:3773/api/channels/thread-watcher/assist";
@@ -1017,4 +1078,59 @@ test("bot-opened ticket thread tags requester vs bot vs staff and surfaces bot_m
   );
   assert.deepEqual(body.bot_messages.map((m) => m.id), ["m1"]);
   assert.ok(!/author_id|owner_id|owner-1|"u1"|"bot-1"/.test(JSON.stringify(body)));
+});
+
+test("manual right-click menu action and /assist-thread scrape 50 messages and POST thread_manual_assist", async () => {
+  const app = load({
+    user: { id: "owner-1" },
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    assistTargetChannelIdStorage: "1582496400409759884",
+    responses: {
+      "/channels/777/messages?limit=50": [
+        {
+          id: "m-2",
+          channel_id: "777",
+          author: { id: "owner-1", global_name: "Owner" },
+          timestamp: "2026-12-15T12:05:00.000Z",
+          content: "Can you share the error?",
+        },
+        {
+          id: "m-1",
+          channel_id: "777",
+          author: { id: "u1", global_name: "Sika" },
+          timestamp: "2026-12-15T12:01:00.000Z",
+          content: "Login fails with 401",
+        },
+      ],
+    },
+  });
+
+  const assistAction = app.calls.menuActions.find((a) => a.label === "Assist with this thread");
+  assert.ok(assistAction);
+  assert.equal(assistAction.visible({ channelId: "777" }), true);
+
+  assistAction.onPress({ channelId: "777" });
+  await settle();
+
+  assert.equal(app.calls.fetches.length, 1);
+  const req = app.calls.fetches[0];
+  assert.equal(req.url, "http://127.0.0.1:3773/api/channels/thread-watcher/assist");
+  assert.equal(req.init.body.event, "thread_manual_assist");
+  assert.equal(req.init.body.target_channel_id, "1582496400409759884");
+  assert.equal(req.init.body.thread.id, "777");
+  assert.equal(req.init.body.channel.id, "555");
+  assert.deepEqual(req.init.body.messages.map((m) => m.id), ["m-1", "m-2"]);
+  assert.ok(app.calls.toasts.some((t) => t.includes("Sent thread to Thread Assist")));
+
+  // /assist-thread rejects non-thread channels cleanly and succeeds on threads.
+  const assistCmd = app.calls.commands.find((c) => c.name === "assist-thread");
+  const replies = [];
+  await assistCmd.execute([], { channelId: "555", reply: (t) => replies.push(t) });
+  assert.equal(app.calls.fetches.length, 1);
+  assert.ok(replies[0].includes("Select or right-click a thread"));
+
+  await assistCmd.execute([], { channelId: "777", reply: (t) => replies.push(t) });
+  assert.equal(app.calls.fetches.length, 2);
+  assert.equal(app.calls.fetches[1].init.body.event, "thread_manual_assist");
+  assert.ok(replies[1].includes("Sent thread to Thread Assist"));
 });
