@@ -1,7 +1,7 @@
 [
   {
     "name": "forum-brain",
-    "description": "Export Discord forum threads as AI-readable Markdown into your brain system via a local receiver",
+    "description": "Export Discord forum threads directly to Chryypt-OS (or optional local Markdown receiver)",
     "url": "plugins/forum-brain/plugin/forum-brain.js"
   },
   {
