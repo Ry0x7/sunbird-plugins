@@ -90,7 +90,7 @@ With an **AI assist webhook URL** on a loopback host (`127.0.0.1`, `localhost`, 
 
 When it syncs: on plugin start and every 5 minutes, on thread create/update and thread list sync for watched channels, and a few seconds after a message in a known thread (bursts are coalesced per thread). A thread is re-sent only when its newest message id, name, tags, or archived state changed, or every 30 minutes so a restarted server repopulates. A thread that was archived gets one final snapshot and is then left alone.
 
-Each snapshot carries the thread name, URL, tags, archived flag, last activity, and the last 50 messages (author display name, timestamp, content, attachment names and URLs, embed titles and descriptions). It never carries your Discord token or author and owner user ids; the token stays inside Sunbird. The Chryypt-OS server keeps snapshots in memory only: active threads for 24 hours since their last sync, archived threads for 3 days, at most 100 threads, and everything is gone when the server restarts.
+Each snapshot carries the thread name, URL, tags, archived flag, last activity, and the last 50 messages (author display name, timestamp, content, attachment names and URLs, embed titles and descriptions; embed text, fields included, is also copied into the message content). It never carries your Discord token or author and owner user ids; the token stays inside Sunbird. The Chryypt-OS server keeps snapshots in memory only: active threads for 24 hours since their last sync, archived threads for 3 days, at most 100 threads, and everything is gone when the server restarts.
 
 ## Development
 

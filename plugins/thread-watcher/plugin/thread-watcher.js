@@ -1,11 +1,11 @@
 // @description Watch channels and forums for new or reopened threads with click-to-jump notifications and optional webhook alerts
-// @version 0.1.4
+// @version 0.1.5
 // @author Ry0x7
 // @permissions discord gateway http
 
 "use strict";
 
-const VERSION = "0.1.4";
+const VERSION = "0.1.5";
 const STORE_KEY = "threadWatcher:channels:v1";
 const WATCHED_KEY = "threadWatcher:watchedIds:v1";
 const ASSIST_WEBHOOK_KEY = "threadWatcher:assistWebhookUrl:v1";
@@ -944,6 +944,16 @@ function messageRole(msg, requesterId) {
   return "staff_or_other";
 }
 
+// Ticket bots keep the form answers in embeds, and Chryypt-OS only reads a short title/description
+// from `embeds`, so the full embed text travels in `content`.
+function embedText(emb) {
+  const fields = Array.isArray(emb && emb.fields) ? emb.fields : [];
+  return [emb && emb.title, emb && emb.description]
+    .concat(fields.map((f) => [f && f.name, f && f.value].filter(Boolean).join(": ")))
+    .filter(Boolean)
+    .join(" | ");
+}
+
 function formatScrapedMessage(msg, ownerUserId, requesterId) {
   const authorId = String((msg && msg.author && msg.author.id) || "");
   const isBot = isBotMessage(msg);
@@ -969,7 +979,10 @@ function formatScrapedMessage(msg, ownerUserId, requesterId) {
     role: messageRole(msg, requesterId),
     is_owner: Boolean(!isBot && ownerUserId && authorId === ownerUserId),
     timestamp: String((msg && msg.timestamp) || ""),
-    content: String((msg && msg.content) || ""),
+    content: [msg && msg.content]
+      .concat(((msg && msg.embeds) || []).map(embedText))
+      .filter(Boolean)
+      .join(" | "),
     attachments: attachments,
     embeds: embeds,
   };
