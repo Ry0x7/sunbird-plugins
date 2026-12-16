@@ -217,6 +217,10 @@ function loadPlugin(overrides = {}) {
     },
     async fetch(url, init) {
       if (state.fetchThrows) throw new Error("connect ECONNREFUSED");
+      if (typeof overrides.fetch === "function") {
+        const custom = await overrides.fetch(url, init);
+        if (custom !== undefined) return custom;
+      }
       posts.push({ url, body: init && init.body });
       return makeRes(200, { ok: true, wrote: "x" }, state.syncJson);
     },
@@ -232,6 +236,13 @@ function loadPlugin(overrides = {}) {
 
   vm.runInNewContext(source, { phoenix: mockPhoenix }, { filename: "forum-brain.js" });
   return { mockPhoenix, storageMap, posts, replies, toasts, copies, sleeps, registered, actions, menuActions, removed, state, settingsValues, unload: () => unloadHandler && unloadHandler() };
+}
+
+function loadLocalPlugin(overrides = {}) {
+  const env = loadPlugin(overrides);
+  env.settingsValues.receiverUrl = "http://127.0.0.1:8787";
+  env.settingsValues.chryyptUrl = "";
+  return env;
 }
 
 function makeCtx(env, channelId) {
@@ -256,7 +267,7 @@ function command(env, name) {
 // ---------------------------------------------------------------- plugin tests
 
 test("export-forum exports every thread with hydrated, AI-readable markdown", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
 
   assert.equal(env.posts.length, 2, "both threads are posted to the receiver");
@@ -277,7 +288,7 @@ test("export-forum exports every thread with hydrated, AI-readable markdown", as
   assert.match(md, /^message_count: 3$/m);
   assert.match(md, /^participants: \["Sika", "carl-bot \(bot\)", "chryypt"\]$/m);
   assert.match(md, /^tags: \["solved"\]$/m);
-  assert.match(md, /^exported_by: "forum-brain 0\.1\.6"$/m);
+  assert.match(md, /^exported_by: "forum-brain 0\.1\.7"$/m);
   assert.match(md, /^# Fixing the flux capacitor noise$/m);
   assert.match(md, /\*\*Sika\*\* · 2026-12-01T10:00:00\.000\+00:00 · edited/);
   assert.match(md, /Ping @Sika in #hardware-help for role @mod/);
@@ -301,14 +312,14 @@ test("export-forum exports every thread with hydrated, AI-readable markdown", as
 });
 
 test("export-forum run inside a thread resolves the parent forum channel", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   await command(env, "export-forum").execute("", makeCtx(env, "777"));
   assert.equal(env.posts.length, 2);
   assert.ok(env.replies.some((r) => r.includes("#hardware-help")));
 });
 
 test("skipUnchanged skips threads with no new messages since the last export", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   env.storageMap.set("lastExport:888", "870");
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
   assert.equal(env.posts.length, 1);
@@ -317,7 +328,7 @@ test("skipUnchanged skips threads with no new messages since the last export", a
 });
 
 test("thread listing falls back to active + archived endpoints and dedupes", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   await command(env, "export-guild").execute("", makeCtx(env, "666"));
   const paths = env.posts.map((p) => p.body.path);
   assert.equal(paths.length, 2, "active and archived threads each export once");
@@ -327,14 +338,14 @@ test("thread listing falls back to active + archived endpoints and dedupes", asy
 });
 
 test("export-all walks every guild and reports a summary", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   await command(env, "export-all").execute("", makeCtx(env, "555"));
   assert.equal(env.posts.length, 4, "both guilds export all their threads");
   assert.ok(env.replies.some((r) => r.includes("Backfill finished") && r.includes("Exported 4, skipped 0, failed 0")), env.replies.join(" | "));
 });
 
 test("a 429 from Discord is retried after waiting", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   env.state.rateLimitOnce.set("/guilds/99/roles", 0.001);
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
   assert.ok(env.sleeps.includes(101), "retry waited 101 ms, got: " + env.sleeps.join(","));
@@ -342,7 +353,7 @@ test("a 429 from Discord is retried after waiting", async () => {
 });
 
 test("a dead receiver stops bulk exports without clipboard spam", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   env.state.fetchThrows = true;
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
   assert.equal(env.posts.length, 0);
@@ -352,7 +363,7 @@ test("a dead receiver stops bulk exports without clipboard spam", async () => {
 });
 
 test("a dead receiver falls back to the clipboard for a single-thread export", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   env.state.fetchThrows = true;
   const action = env.actions[0];
   assert.ok(action, "message action is registered");
@@ -364,7 +375,7 @@ test("a dead receiver falls back to the clipboard for a single-thread export", a
 });
 
 test("the message action rejects non-forum threads politely", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   const action = env.actions[0];
   action.onPress({ channelId: "555", messageId: "1", currentUserId: "u2", reply: () => {} });
   await pollUntil(() => env.toasts.length > 0, 2000);
@@ -424,7 +435,7 @@ function menuAction(env) {
 }
 
 test("right-clicking a forum channel exports every thread in it", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   const action = menuAction(env);
   assert.equal(action.target, "channel");
   const replies = [];
@@ -437,13 +448,13 @@ test("right-clicking a forum channel exports every thread in it", async () => {
 });
 
 test("right-clicking a thread exports its parent forum", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   menuAction(env).onPress({ channelId: "777", reply: () => {} });
   await pollUntil(() => env.posts.length === 2, 2000);
 });
 
 test("right-clicking a text channel explains it is not a forum", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   const replies = [];
   menuAction(env).onPress({ channelId: "600", reply: (t) => replies.push(t) });
   await pollUntil(() => replies.length > 0, 2000);
@@ -456,7 +467,7 @@ test("right-clicking a text channel explains it is not a forum", async () => {
 // These pin the degraded-but-working behavior for each missing member.
 
 test("export works when phoenix.sleep is missing (GPUI build)", async () => {
-  const env = loadPlugin({ omitSleep: true });
+  const env = loadLocalPlugin({ omitSleep: true });
   const cmd = env.registered.find((c) => c.name === "export-forum");
   await cmd.execute({}, makeCtx(env, "555"));
   await pollUntil(() => env.posts.length >= 2, 3000);
@@ -465,7 +476,7 @@ test("export works when phoenix.sleep is missing (GPUI build)", async () => {
 });
 
 test("bulk export names phoenix.fetch when it is missing", async () => {
-  const env = loadPlugin({ omitFetch: true });
+  const env = loadLocalPlugin({ omitFetch: true });
   const cmd = env.registered.find((c) => c.name === "export-forum");
   await cmd.execute({}, makeCtx(env, "555"));
   await pollUntil(() => env.replies.some((r) => r.includes("Stopped")), 3000);
@@ -474,7 +485,7 @@ test("bulk export names phoenix.fetch when it is missing", async () => {
 });
 
 test("test receiver button works when res.json() returns a sync value", async () => {
-  const env = loadPlugin({ syncJson: true });
+  const env = loadLocalPlugin({ syncJson: true });
   env.state.schema.testReceiver.onPress();
   await pollUntil(() => env.toasts.length >= 1, 3000);
   assert.ok(env.toasts.some((t) => t.includes("Receiver is up")));
@@ -482,8 +493,44 @@ test("test receiver button works when res.json() returns a sync value", async ()
 
 // ------------------------------------------------------- Chryypt-OS loopback sync
 
+test("zero-config default export posts directly to Chryypt-OS without touching local receiver", async () => {
+  const env = loadPlugin();
+  assert.equal(env.settingsValues.chryyptUrl, "http://127.0.0.1:3773");
+  assert.equal(env.settingsValues.receiverUrl, "");
+  assert.equal(env.settingsValues.syncToChryypt, true);
+
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+
+  assert.equal(env.posts.length, 2);
+  assert.ok(env.posts.every((p) => p.url === "http://127.0.0.1:3773/api/channels/forum-brain/sync"));
+  assert.equal(env.storageMap.get("lastChryyptSync:777"), "900");
+  assert.equal(env.storageMap.get("lastChryyptSync:888"), "870");
+  assert.equal(env.storageMap.has("lastExport:777"), false);
+  assert.ok(
+    env.replies.some((r) => r.includes("Exported 2, skipped 0, failed 0. (Chryypt-OS synced 2).")),
+    env.replies.join(" | ")
+  );
+});
+
+test("threads previously exported only locally (lastExport) still sync to Chryypt-OS once, then skip", async () => {
+  const env = loadPlugin();
+  env.storageMap.set("lastExport:777", "900");
+  env.storageMap.set("lastExport:888", "870");
+
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.equal(env.posts.length, 2, "must not skip when lastChryyptSync is missing");
+  assert.equal(env.storageMap.get("lastChryyptSync:777"), "900");
+  assert.equal(env.storageMap.get("lastChryyptSync:888"), "870");
+
+  env.replies.length = 0;
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.equal(env.posts.length, 2, "second run skips already-synced threads");
+  assert.ok(env.replies.some((r) => r.includes("Exported 0, skipped 2, failed 0.")));
+});
+
 test("export-forum pushes loopback snapshots to Chryypt-OS alongside local export without user ids", async () => {
   const env = loadPlugin();
+  env.settingsValues.receiverUrl = "http://127.0.0.1:8787";
   env.settingsValues.chryyptUrl = "http://127.0.0.1:3773/api/channels/thread-watcher/assist";
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
 
@@ -517,12 +564,13 @@ test("export-forum supports Chryypt-OS-only mode when receiverUrl is blank", asy
 
   assert.equal(env.posts.length, 2);
   assert.ok(env.posts.every((p) => p.url === "http://localhost:3773/api/channels/forum-brain/sync"));
-  assert.equal(env.storageMap.get("lastExport:777"), "900");
-  assert.equal(env.storageMap.get("lastExport:888"), "870");
+  assert.equal(env.storageMap.get("lastChryyptSync:777"), "900");
+  assert.equal(env.storageMap.get("lastChryyptSync:888"), "870");
 });
 
 test("Chryypt-OS sync honors the off switch and ignores non-loopback hosts", async () => {
   const off = loadPlugin();
+  off.settingsValues.receiverUrl = "http://127.0.0.1:8787";
   off.settingsValues.chryyptUrl = "http://127.0.0.1:3773";
   off.settingsValues.syncToChryypt = false;
   await command(off, "export-forum").execute("", makeCtx(off, "555"));
@@ -530,14 +578,16 @@ test("Chryypt-OS sync honors the off switch and ignores non-loopback hosts", asy
   assert.equal(off.posts.filter((p) => p.url.endsWith("/thread")).length, 2);
 
   const remote = loadPlugin();
+  remote.settingsValues.receiverUrl = "http://127.0.0.1:8787";
   remote.settingsValues.chryyptUrl = "https://example.com:3773";
   await command(remote, "export-forum").execute("", makeCtx(remote, "555"));
   assert.equal(remote.posts.filter((p) => p.url.includes("example.com")).length, 0);
   assert.equal(remote.posts.filter((p) => p.url.endsWith("/thread")).length, 2);
 });
 
-test("Chryypt-OS sync failure does not abort local receiver export", async () => {
+test("Chryypt-OS sync failure does not abort local receiver export and reports sync failed", async () => {
   const env = loadPlugin();
+  env.settingsValues.receiverUrl = "http://127.0.0.1:8787";
   env.settingsValues.chryyptUrl = "http://127.0.0.1:3773";
   const origFetch = env.mockPhoenix.fetch;
   env.mockPhoenix.fetch = async (url, init) => {
@@ -546,13 +596,13 @@ test("Chryypt-OS sync failure does not abort local receiver export", async () =>
   };
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
   assert.equal(env.posts.filter((p) => p.url.endsWith("/thread")).length, 2);
-  assert.ok(env.replies.some((r) => r.includes("Exported 2, skipped 0, failed 0")));
+  assert.ok(env.replies.some((r) => r.includes("Exported 2, skipped 0, failed 0. (Chryypt-OS synced 0, sync failed 2).")));
 });
 
-test("a thread whose Chryypt-OS sync failed is retried on the next run instead of skipped", async () => {
+test("dual mode retries failed Chryypt-OS sync without re-posting unchanged local receiver files", async () => {
   const env = loadPlugin();
+  env.settingsValues.receiverUrl = "http://127.0.0.1:8787";
   env.settingsValues.chryyptUrl = "http://127.0.0.1:3773";
-  // Both threads were marked done earlier; this forced re-export runs while Chryypt-OS is down.
   env.storageMap.set("lastExport:777", "900");
   env.storageMap.set("lastExport:888", "870");
   env.settingsValues.skipUnchanged = false;
@@ -563,23 +613,88 @@ test("a thread whose Chryypt-OS sync failed is retried on the next run instead o
     return origFetch(url, init);
   };
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.equal(env.posts.filter((p) => p.url.endsWith("/thread")).length, 2);
+  assert.equal(env.posts.filter((p) => p.url.endsWith("forum-brain/sync")).length, 0);
 
   down = false;
   env.settingsValues.skipUnchanged = true;
   env.replies.length = 0;
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.equal(env.posts.filter((p) => p.url.endsWith("/thread")).length, 2, "unchanged local receiver files are not re-posted");
   assert.equal(env.posts.filter((p) => p.url.endsWith("forum-brain/sync")).length, 2, "both threads reach Chryypt-OS");
-  assert.ok(env.replies.some((r) => r.includes("Exported 2, skipped 0, failed 0")), env.replies.join(" | "));
+  assert.ok(env.replies.some((r) => r.includes("Exported 2, skipped 0, failed 0. (Chryypt-OS synced 2).")), env.replies.join(" | "));
 
   env.replies.length = 0;
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
-  assert.ok(env.replies.some((r) => r.includes("Exported 0, skipped 2, failed 0")), env.replies.join(" | "));
+  assert.ok(env.replies.some((r) => r.includes("Exported 0, skipped 2, failed 0.")), env.replies.join(" | "));
+});
+
+test("testChryypt button reports 200 with count, 400 legacy server, unreachable, and invalid URLs", async () => {
+  let mode = "ok";
+  const env = loadPlugin({
+    fetch: async (url, init) => {
+      env.posts.push({ url, body: init && init.body });
+      if (mode === "ok") return makeRes(200, { ok: true, count: 41 });
+      if (mode === "legacy") return makeRes(400, "Bad Request");
+      throw new Error("connect ECONNREFUSED");
+    },
+  });
+
+  env.state.schema.testChryypt.onPress();
+  await pollUntil(() => env.toasts.length >= 1, 2000);
+  assert.ok(env.toasts[0].includes("Chryypt-OS is up") && env.toasts[0].includes("41 forum threads stored"), env.toasts[0]);
+  assert.equal(env.posts[0].body.event, "forum_brain_test");
+
+  mode = "legacy";
+  env.state.schema.testChryypt.onPress();
+  await pollUntil(() => env.toasts.length >= 2, 2000);
+  assert.ok(env.toasts[1].includes("restart/update Chryypt-OS"), env.toasts[1]);
+
+  mode = "down";
+  env.state.schema.testChryypt.onPress();
+  await pollUntil(() => env.toasts.length >= 3, 2000);
+  assert.ok(env.toasts[2].includes("Chryypt-OS not reachable"), env.toasts[2]);
+
+  env.settingsValues.chryyptUrl = "https://example.com:3773";
+  env.state.schema.testChryypt.onPress();
+  await pollUntil(() => env.toasts.length >= 4, 2000);
+  assert.ok(env.toasts[3].includes("not a loopback address"), env.toasts[3]);
+
+  env.state.schema.testReceiver.onPress();
+  await pollUntil(() => env.toasts.length >= 5, 2000);
+  assert.ok(env.toasts[4].includes("Local receiver URL is blank"), env.toasts[4]);
+});
+
+test("single-thread message action reports synced, skipped, and offline clipboard without marking lastChryyptSync", async () => {
+  const env = loadPlugin();
+  const action = env.actions[0];
+  const replies = [];
+  action.onPress({ channelId: "777", messageId: "900", currentUserId: "u2", reply: (t) => replies.push(t) });
+  await pollUntil(() => replies.length === 1, 2000);
+  assert.equal(replies[0], "Synced to Chryypt-OS.");
+  assert.ok(env.toasts.some((t) => t.includes('Synced "Fixing the flux capacitor noise" to Chryypt-OS.')));
+  assert.equal(env.storageMap.get("lastChryyptSync:777"), "900");
+
+  // Second press skips cleanly and does not say "Exported"
+  action.onPress({ channelId: "777", messageId: "900", currentUserId: "u2", reply: (t) => replies.push(t) });
+  await pollUntil(() => replies.length === 2, 2000);
+  assert.ok(replies[1].includes("Skipped"));
+  assert.ok(env.toasts.some((t) => t.includes('Skipped "Fixing the flux capacitor noise"')));
+
+  // Offline fallback copies to clipboard without writing lastChryyptSync
+  const offlineEnv = loadPlugin();
+  offlineEnv.state.fetchThrows = true;
+  const offlineReplies = [];
+  offlineEnv.actions[0].onPress({ channelId: "777", messageId: "900", currentUserId: "u2", reply: (t) => offlineReplies.push(t) });
+  await pollUntil(() => offlineEnv.copies.length === 1, 2000);
+  assert.equal(offlineEnv.storageMap.has("lastChryyptSync:777"), false);
+  assert.ok(offlineEnv.toasts.some((t) => t.includes("Chryypt-OS offline")));
 });
 
 // -------------------------------------------------- forum discovery & menu regressions
 
 test("forum export uses /threads/search for active and archived threads when /threads and /threads/active are refused", async () => {
-  const env = loadPlugin({
+  const env = loadLocalPlugin({
     route(pathname, params) {
       if (pathname === "/channels/555/threads") return { __status: 405 };
       if (pathname === "/guilds/99/threads/active") return { __status: 403 };
@@ -602,7 +717,7 @@ test("forum export uses /threads/search for active and archived threads when /th
 });
 
 test("forum export falls back to phoenix.stores cache when all REST thread-list routes return 405", async () => {
-  const env = loadPlugin({
+  const env = loadLocalPlugin({
     route(pathname) {
       if (pathname === "/channels/555/threads") return { __status: 405 };
       if (pathname === "/channels/555/threads/search") return { __status: 405 };
@@ -633,7 +748,7 @@ test("forum export falls back to phoenix.stores cache when all REST thread-list 
 });
 
 test("empty /channels/{id}/threads response does not skip fallback discovery", async () => {
-  const env = loadPlugin({
+  const env = loadLocalPlugin({
     route(pathname, params) {
       if (pathname === "/channels/555/threads") return { threads: [], has_more: false };
       if (pathname === "/channels/555/threads/search" && params.get("archived") === "false") {
@@ -671,6 +786,7 @@ test("bot-opened forum thread attributes thread_author to human requester and se
       return undefined;
     },
   });
+  env.settingsValues.receiverUrl = "http://127.0.0.1:8787";
   env.settingsValues.chryyptUrl = "http://127.0.0.1:3773";
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
 
@@ -696,7 +812,7 @@ test("bot-opened forum thread attributes thread_author to human requester and se
 });
 
 test("channel menu action accepts ctx.id when ctx.channelId is absent and unload cleans up UI actions", async () => {
-  const env = loadPlugin();
+  const env = loadLocalPlugin();
   const replies = [];
   menuAction(env).onPress({ id: "555", reply: (t) => replies.push(t) });
   await pollUntil(() => env.posts.length === 2, 2000);

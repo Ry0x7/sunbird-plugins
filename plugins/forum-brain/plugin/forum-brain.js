@@ -1,12 +1,13 @@
-// @description Export Discord forum threads as AI-readable Markdown into your brain system via a local receiver
-// @version 0.1.6
+// @description Export Discord forum threads directly to Chryypt-OS (or optional local Markdown receiver)
+// @version 0.1.7
 // @author Ry0x7
 // @permissions discord http
 
 "use strict";
 
-const PLUGIN_VERSION = "forum-brain 0.1.6";
+const PLUGIN_VERSION = "forum-brain 0.1.7";
 const LAST_KEY = "lastExport:";
+const LAST_CHRYYPT_KEY = "lastChryyptSync:";
 const FORUM_TYPES = [15, 16]; // GUILD_FORUM, GUILD_MEDIA
 const THREAD_TYPES = [11, 12]; // public thread, private thread
 const CHRYYPT_SYNC_PATH = "/api/channels/forum-brain/sync";
@@ -18,23 +19,23 @@ let RUNNING = false;
 const removers = [];
 
 const settings = phoenix.settings.define({
-  receiverUrl: {
-    type: "text",
-    title: "Receiver URL",
-    description: "Where the local brain receiver listens. Run receiver/brain-receiver.mjs first. Leave blank to export only to Chryypt-OS.",
-    default: "http://127.0.0.1:8787",
-  },
   chryyptUrl: {
     type: "text",
     title: "Chryypt-OS server URL",
-    description: "Optional loopback Chryypt-OS server URL (e.g. http://127.0.0.1:3773). Exported forum threads are also pushed to /api/channels/forum-brain/sync so Nod can read them directly. Non-loopback hosts are ignored.",
-    default: "",
+    description: "Loopback Chryypt-OS server URL (default http://127.0.0.1:3773). Exported forum threads push directly to /api/channels/forum-brain/sync so Chryypt-OS persists them and trains Freebuff knowledge. Non-loopback hosts are ignored.",
+    default: "http://127.0.0.1:3773",
   },
   syncToChryypt: {
     type: "switch",
     title: "Sync exported threads to Chryypt-OS",
-    description: "Needs a loopback Chryypt-OS server URL. Pushes a snapshot (last 50 messages, no user IDs or tokens) of each exported forum thread alongside local export. Turn off to stop sending.",
+    description: "Needs a loopback Chryypt-OS server URL. Pushes a snapshot (last 50 messages, no user IDs or tokens) of each exported forum thread directly to Chryypt-OS. Turn off to stop sending.",
     default: true,
+  },
+  receiverUrl: {
+    type: "text",
+    title: "Receiver URL (optional)",
+    description: "Optional local brain-receiver.mjs URL (e.g. http://127.0.0.1:8787) if you also want Markdown files written to disk. Leave blank to export directly to Chryypt-OS.",
+    default: "",
   },
   includeBots: {
     type: "switch",
@@ -59,6 +60,13 @@ const settings = phoenix.settings.define({
     title: "Delay between API calls (ms)",
     description: "Throttles bulk exports to stay well under Discord rate limits.",
     default: 150,
+  },
+  testChryypt: {
+    type: "button",
+    title: "Test Chryypt-OS",
+    onPress() {
+      runBackground(testChryypt);
+    },
   },
   testReceiver: {
     type: "button",
@@ -447,7 +455,7 @@ function buildChryyptSnapshot(input, rendered, info) {
 // ---------------------------------------------------------------- delivery
 
 function receiverUrl() {
-  return String(settings.receiverUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
+  return String(settings.receiverUrl || "").trim().replace(/\/+$/, "");
 }
 
 function getChryyptSyncUrl() {
@@ -473,6 +481,56 @@ async function syncToChryyptServer(snapshot, syncUrl) {
   }
   if (res && res.status >= 200 && res.status < 300) return true;
   throw new ReceiverError("Chryypt-OS answered " + (res ? res.status : "unknown"));
+}
+
+async function testChryypt() {
+  const syncUrl = getChryyptSyncUrl();
+  if (!syncUrl) {
+    toast("Chryypt-OS sync is off or URL is not a loopback address.");
+    return;
+  }
+  if (typeof phoenix.fetch !== "function") {
+    toast("phoenix.fetch unavailable on this build");
+    return;
+  }
+  let res;
+  try {
+    res = await phoenix.fetch(syncUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: {
+        event: "forum_brain_test",
+        plugin: "forum-brain",
+        version: PLUGIN_VERSION,
+      },
+    });
+  } catch (err) {
+    toast("Chryypt-OS not reachable at " + syncUrl + ".");
+    return;
+  }
+  const body = await safeJson(res);
+  if (res && res.status >= 200 && res.status < 300 && body && body.ok) {
+    toast(
+      "Chryypt-OS is up at " +
+        syncUrl +
+        (typeof body.count === "number" ? " (" + body.count + " forum threads stored)" : "") +
+        "."
+    );
+  } else if (res && res.status === 400) {
+    toast(
+      "Chryypt-OS is reachable at " +
+        syncUrl +
+        " (restart/update Chryypt-OS for persistence & test support)."
+    );
+  } else {
+    toast(
+      "Chryypt-OS returned HTTP " +
+        (res ? res.status : "unknown") +
+        " at " +
+        syncUrl +
+        "."
+    );
+  }
 }
 
 class ReceiverError extends Error {
@@ -501,22 +559,27 @@ async function deliverDoc(doc) {
 }
 
 async function testReceiver() {
+  const url = receiverUrl();
+  if (!url) {
+    toast("Local receiver URL is blank (using Chryypt-OS direct sync).");
+    return;
+  }
   if (typeof phoenix.fetch !== "function") {
-    phoenix.ui.toast("phoenix.fetch unavailable on this build");
+    toast("phoenix.fetch unavailable on this build");
     return;
   }
   let res;
   try {
-    res = await phoenix.fetch(receiverUrl() + "/health");
+    res = await phoenix.fetch(url + "/health");
   } catch (err) {
-    phoenix.ui.toast("Receiver not reachable at " + receiverUrl());
+    toast("Receiver not reachable at " + url);
     return;
   }
   const body = await safeJson(res);
   if (res.status >= 200 && res.status < 300 && body && body.ok) {
-    phoenix.ui.toast("Receiver is up at " + receiverUrl());
+    toast("Receiver is up at " + url);
   } else {
-    phoenix.ui.toast("Receiver not reachable at " + receiverUrl());
+    toast("Receiver not reachable at " + url);
   }
 }
 
@@ -764,9 +827,25 @@ async function exportThread(ctx) {
   const thread = ctx.thread;
   const stats = ctx.stats;
 
+  const hasReceiver = receiverUrl() !== "";
+  const syncUrl = getChryyptSyncUrl();
+  if (!hasReceiver && !syncUrl) {
+    throw new ReceiverError(
+      "no export destination configured (set Chryypt-OS server URL or Receiver URL)"
+    );
+  }
+
   const newest = await newestMessageId(thread.id);
-  const stored = phoenix.storage.get(LAST_KEY + thread.id);
-  if (newest && settings.skipUnchanged && stored === newest) {
+  const needLocal =
+    hasReceiver &&
+    (!settings.skipUnchanged || !newest || phoenix.storage.get(LAST_KEY + thread.id) !== newest);
+  const needChryypt =
+    Boolean(syncUrl) &&
+    (!settings.skipUnchanged ||
+      !newest ||
+      phoenix.storage.get(LAST_CHRYYPT_KEY + thread.id) !== newest);
+
+  if (!needLocal && !needChryypt) {
     stats.skipped += 1;
     return;
   }
@@ -783,38 +862,54 @@ async function exportThread(ctx) {
     roles: await getRoles(guild.id),
   });
 
-  const hasReceiver = String(settings.receiverUrl || "").trim() !== "";
-  const syncUrl = getChryyptSyncUrl();
-  let delivered = false;
-  let syncFailed = false;
-  if (hasReceiver || !syncUrl) {
+  const marker = fetched.newestId || newest || thread.id;
+  let localDone = false;
+  let chryyptDone = false;
+  let clipboardUsed = false;
+
+  if (needLocal) {
     try {
       await deliverDoc(doc);
-      delivered = true;
+      phoenix.storage.set(LAST_KEY + thread.id, marker);
+      localDone = true;
     } catch (err) {
-      if (ctx.allowClipboard) {
+      if (ctx.allowClipboard && !needChryypt) {
         phoenix.ui.copy(doc.markdown);
-        phoenix.ui.toast("Receiver offline. Copied \"" + thread.name + "\" to the clipboard.");
-        delivered = true;
+        toast("Receiver offline. Copied \"" + thread.name + "\" to the clipboard.");
+        phoenix.storage.set(LAST_KEY + thread.id, marker);
+        clipboardUsed = true;
       } else {
         throw err;
       }
     }
-    if (syncUrl) {
-      try {
-        await syncToChryyptServer(doc.snapshot, syncUrl);
-      } catch (err) {
-        syncFailed = true;
+  }
+
+  if (needChryypt) {
+    try {
+      await syncToChryyptServer(doc.snapshot, syncUrl);
+      phoenix.storage.set(LAST_CHRYYPT_KEY + thread.id, marker);
+      stats.synced += 1;
+      chryyptDone = true;
+    } catch (err) {
+      if (hasReceiver) {
+        // "" matches no message id, so a failed Chryypt-OS sync is retried on the next run.
+        phoenix.storage.set(LAST_CHRYYPT_KEY + thread.id, "");
+        stats.syncFailed += 1;
         plog("Chryypt-OS sync failed for " + thread.id + ": " + ((err && err.message) || err));
+      } else if (ctx.allowClipboard) {
+        phoenix.ui.copy(doc.markdown);
+        toast("Chryypt-OS offline. Copied \"" + thread.name + "\" to the clipboard.");
+        clipboardUsed = true;
+      } else {
+        throw err;
       }
     }
-  } else {
-    await syncToChryyptServer(doc.snapshot, syncUrl);
-    delivered = true;
   }
-  if (delivered) {
-    // "" matches no message id, so a failed Chryypt-OS sync is retried on the next run.
-    phoenix.storage.set(LAST_KEY + thread.id, syncFailed ? "" : fetched.newestId || thread.id);
+
+  if (clipboardUsed) {
+    stats.clipboard += 1;
+  }
+  if (localDone || chryyptDone || clipboardUsed) {
     stats.exported += 1;
     plog("exported " + doc.path);
   }
@@ -865,7 +960,7 @@ async function exportGuild(guild, stats, toastProgress) {
 // ---------------------------------------------------------------- run control
 
 function newStats() {
-  return { exported: 0, skipped: 0, failed: 0, errors: [] };
+  return { exported: 0, skipped: 0, failed: 0, synced: 0, syncFailed: 0, clipboard: 0, errors: [] };
 }
 
 async function acquireRun() {
@@ -883,9 +978,27 @@ function releaseRun() {
 }
 
 function statsLine(stats) {
-  return (
-    "Exported " + stats.exported + ", skipped " + stats.skipped + ", failed " + stats.failed + "."
-  );
+  let line =
+    "Exported " + stats.exported + ", skipped " + stats.skipped + ", failed " + stats.failed + ".";
+  if (stats.synced > 0 || stats.syncFailed > 0) {
+    line +=
+      " (Chryypt-OS synced " +
+      stats.synced +
+      (stats.syncFailed > 0 ? ", sync failed " + stats.syncFailed : "") +
+      ").";
+  }
+  return line;
+}
+
+function stoppedMessage(err, stats) {
+  const msg = (err && err.message) || String(err);
+  const hint =
+    msg.indexOf("Chryypt-OS") !== -1
+      ? " Start Chryypt-OS and run again; already-exported threads are skipped."
+      : msg.indexOf("no export destination") !== -1
+        ? " Set Chryypt-OS server URL or Receiver URL in plugin settings."
+        : " Start the receiver and run again; already-exported threads are skipped.";
+  return "Stopped: " + msg + ". " + statsLine(stats) + hint;
 }
 
 async function resolveChannelContext(channelId) {
@@ -951,10 +1064,7 @@ phoenix.commands.register({
         ctx.reply("#" + channel.name + ": " + total + " threads. " + statsLine(stats));
       } catch (err) {
         if (err && err.isReceiver) {
-          ctx.reply(
-            "Stopped: " + err.message + ". " + statsLine(stats) +
-              " Start the receiver and run again; already-exported threads are skipped."
-          );
+          ctx.reply(stoppedMessage(err, stats));
           return;
         }
         throw err;
@@ -992,10 +1102,7 @@ phoenix.commands.register({
         ctx.reply(guild.name + ": " + forums + " forum channel(s). " + statsLine(stats));
       } catch (err) {
         if (err && err.isReceiver) {
-          ctx.reply(
-            "Stopped: " + err.message + ". " + statsLine(stats) +
-              " Start the receiver and run again; already-exported threads are skipped."
-          );
+          ctx.reply(stoppedMessage(err, stats));
           return;
         }
         throw err;
@@ -1026,7 +1133,12 @@ phoenix.commands.register({
           await exportGuild(guild, stats, true);
         } catch (err) {
           if (err && err.isReceiver) {
-            stopped = "receiver unreachable";
+            stopped =
+              err.message && err.message.indexOf("Chryypt-OS") !== -1
+                ? "Chryypt-OS unreachable"
+                : err.message && err.message.indexOf("no export destination") !== -1
+                  ? "no export destination configured"
+                  : "receiver unreachable";
             break;
           }
           stats.failed += 1;
@@ -1080,8 +1192,33 @@ if (phoenix.ui && typeof phoenix.ui.addMessageAction === "function") {
               allowClipboard: true,
               channelNames: channelNames,
             });
-            toast("Exported \"" + resolved.thread.name + "\".");
-            if (ctx && typeof ctx.reply === "function") ctx.reply("Saved to the brain receiver.");
+            const hasLocal = receiverUrl() !== "";
+            if (stats.skipped > 0) {
+              toast("Skipped \"" + resolved.thread.name + "\" (unchanged).");
+              if (ctx && typeof ctx.reply === "function") {
+                ctx.reply("Skipped \"" + resolved.thread.name + "\" (no new messages).");
+              }
+            } else if (stats.clipboard > 0) {
+              if (ctx && typeof ctx.reply === "function") {
+                ctx.reply("Copied \"" + resolved.thread.name + "\" to the clipboard.");
+              }
+            } else if (stats.synced > 0 && !hasLocal) {
+              toast("Synced \"" + resolved.thread.name + "\" to Chryypt-OS.");
+              if (ctx && typeof ctx.reply === "function") ctx.reply("Synced to Chryypt-OS.");
+            } else if (stats.synced > 0) {
+              toast("Exported \"" + resolved.thread.name + "\" (Chryypt-OS synced).");
+              if (ctx && typeof ctx.reply === "function") {
+                ctx.reply("Saved to the brain receiver and synced to Chryypt-OS.");
+              }
+            } else if (stats.syncFailed > 0) {
+              toast("Saved \"" + resolved.thread.name + "\" to receiver (Chryypt-OS sync failed).");
+              if (ctx && typeof ctx.reply === "function") {
+                ctx.reply("Saved to the brain receiver (Chryypt-OS sync failed).");
+              }
+            } else {
+              toast("Exported \"" + resolved.thread.name + "\".");
+              if (ctx && typeof ctx.reply === "function") ctx.reply("Saved to the brain receiver.");
+            }
           } finally {
             releaseRun();
           }
@@ -1133,10 +1270,7 @@ if (phoenix.ui && typeof phoenix.ui.addMenuAction === "function") {
               say("#" + channel.name + ": " + total + " threads. " + statsLine(stats));
             } catch (err) {
               if (err && err.isReceiver) {
-                say(
-                  "Stopped: " + err.message + ". " + statsLine(stats) +
-                    " Start the receiver and run again; already-exported threads are skipped."
-                );
+                say(stoppedMessage(err, stats));
                 return;
               }
               throw err;
@@ -1169,4 +1303,4 @@ if (typeof phoenix.onUnload === "function") {
   });
 }
 
-plog("forum-brain 0.1.6 loaded");
+plog("forum-brain 0.1.7 loaded");

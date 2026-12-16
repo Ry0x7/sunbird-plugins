@@ -9,7 +9,7 @@ no build step. This library supersedes the standalone `sunbird-forum-brain` and
 
 | Plugin | What it does | Docs |
 |---|---|---|
-| **forum-brain** | Exports Discord forum threads as AI-readable Markdown (YAML frontmatter, hydrated mentions, chronological transcript) to a tiny local receiver that writes files for your brain system. Triggers: channel right-click menu, `/export-forum`, `/export-guild`, `/export-all`, plus a message action. | [plugins/forum-brain](plugins/forum-brain/README.md) |
+| **forum-brain** | Exports Discord forum threads directly to Chryypt-OS (or an optional local Markdown receiver). Triggers: channel right-click menu, `/export-forum`, `/export-guild`, `/export-all`, plus a message action. | [plugins/forum-brain](plugins/forum-brain/README.md) |
 | **thread-favorites** | Favorite channels from the right-click menu and see all their threads on one dedicated page, newest first, refreshing live. | [plugins/thread-favorites](plugins/thread-favorites/README.md) |
 | **thread-watcher** | Watch channels and forums via gateway events for new or reopened threads, with keyword/tag filters, click-to-jump notifications, and optional webhook alerts. | [plugins/thread-watcher](plugins/thread-watcher/README.md) |
 
@@ -28,8 +28,9 @@ Then install either plugin from the list. Or install a file directly with **+ UR
 - thread-favorites: `https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/plugins/thread-favorites/plugin/thread-favorites.js`
 - thread-watcher: `https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/plugins/thread-watcher/plugin/thread-watcher.js`
 
-forum-brain also needs its local receiver running (Node 18+, zero dependencies), see its
-README for the one command.
+forum-brain defaults to pushing exports directly to Chryypt-OS at `http://127.0.0.1:3773`
+(zero extra processes required), and can optionally also write `.md` files to disk using
+its local receiver (`node receiver/brain-receiver.mjs`), see its README.
 
 ## Layout
 
