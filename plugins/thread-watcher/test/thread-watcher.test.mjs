@@ -41,6 +41,9 @@ function load(overrides = {}) {
   if (overrides.assistTargetChannelIdStorage) {
     storage.set("threadWatcher:assistTargetChannelId:v1", overrides.assistTargetChannelIdStorage);
   }
+  if (overrides.assistMentionUserIdStorage) {
+    storage.set("threadWatcher:assistMentionUserId:v1", overrides.assistMentionUserIdStorage);
+  }
   const settings = {};
   const responses = {
     "/channels/555": {
@@ -64,6 +67,7 @@ function load(overrides = {}) {
     "/users/u1": { id: "u1", username: "sika", global_name: "Sika" },
     "/users/@me": { id: "owner-1", username: "owner", global_name: "Owner" },
   };
+  if (overrides.omitCurrentUser) delete responses["/users/@me"];
   if (overrides.responses) Object.assign(responses, overrides.responses);
 
   function reply(status, body) {
@@ -185,6 +189,9 @@ test("registers settings, menu actions, /watch-channel command, and thread gatew
     "assistWebhookUrl",
     "syncThreads",
     "autoAssistOnReply",
+    "assistMentionMe",
+    "assistMentionUserId",
+    "assistDirectMessage",
     "assistTargetChannelId",
     "testWebhook",
   ]) {
@@ -192,6 +199,9 @@ test("registers settings, menu actions, /watch-channel command, and thread gatew
   }
   assert.equal(app.calls.schema.syncThreads.default, true);
   assert.equal(app.settings.autoAssistOnReply, false);
+  assert.equal(app.settings.assistMentionMe, true);
+  assert.equal(app.settings.assistMentionUserId, "");
+  assert.equal(app.settings.assistDirectMessage, true);
   assert.equal(app.calls.menuActions.length, 3);
   assert.ok(app.calls.menuActions.some((a) => a.target === "channel" && a.label === "Assist with this thread"));
   assert.equal(app.calls.commands.length, 2);
@@ -795,8 +805,13 @@ test("assistWebhookUrl fires ONLY when owner replies in a watched thread, scrapi
   const req = app.calls.fetches[0];
   assert.equal(req.url, "http://127.0.0.1:3773/api/channels/thread-watcher/assist");
   assert.equal(req.init.body.event, "thread_owner_reply");
+  assert.equal(req.init.body.mention, true);
+  assert.equal(req.init.body.mention_user_id, "owner-1");
+  assert.equal(req.init.body.dm_user_id, "owner-1");
+  assert.equal("target_channel_id" in req.init.body, false);
   assert.equal(req.init.body.thread.id, "777");
   assert.equal(req.init.body.thread.name, "ticket-freebuff-login");
+  assert.equal(req.init.body.thread.url, "https://discord.com/channels/99/777\n<@owner-1>");
   assert.deepEqual(req.init.body.thread.tags, ["Bug"]);
   assert.equal(req.init.body.channel.id, "555");
   assert.equal(req.init.body.channel.name, "hardware-help");
@@ -837,7 +852,7 @@ test("assistWebhookUrl supports phoenix.user shortcut and storage fallback", asy
   assert.equal("target_channel_id" in app.calls.fetches[0].init.body, false);
 });
 
-test("assistTargetChannelId includes target_channel_id from setting or storage fallback", async () => {
+test("assistTargetChannelId routes to DM by default and includes target_channel_id when assistDirectMessage is off", async () => {
   const fromStorage = load({
     user: { id: "owner-direct" },
     watchedIds: ["555"],
@@ -850,6 +865,22 @@ test("assistTargetChannelId includes target_channel_id from setting or storage f
   fromStorage.settings.autoAssistOnReply = true;
 
   fromStorage.emit("messageCreate", {
+    id: "m-target-dm-default",
+    channel_id: "777",
+    author: { id: "owner-direct", global_name: "Owner" },
+    content: "Checking DM default",
+    timestamp: "2026-12-15T12:10:30.000Z",
+  });
+  await settle();
+  assert.equal(fromStorage.calls.fetches.length, 1);
+  assert.equal("target_channel_id" in fromStorage.calls.fetches[0].init.body, false);
+  assert.equal(fromStorage.calls.fetches[0].init.body.dm_user_id, "owner-direct");
+  assert.equal(fromStorage.calls.fetches[0].init.body.mention, true);
+  assert.equal(fromStorage.calls.fetches[0].init.body.mention_user_id, "owner-direct");
+  assert.equal(fromStorage.calls.fetches[0].init.body.thread.url, "https://discord.com/channels/99/777\n<@owner-direct>");
+
+  fromStorage.settings.assistDirectMessage = false;
+  fromStorage.emit("messageCreate", {
     id: "m-target-storage",
     channel_id: "777",
     author: { id: "owner-direct", global_name: "Owner" },
@@ -857,8 +888,12 @@ test("assistTargetChannelId includes target_channel_id from setting or storage f
     timestamp: "2026-12-15T12:11:00.000Z",
   });
   await settle();
-  assert.equal(fromStorage.calls.fetches.length, 1);
-  assert.equal(fromStorage.calls.fetches[0].init.body.target_channel_id, "1582496400409759884");
+  assert.equal(fromStorage.calls.fetches.length, 2);
+  assert.equal(fromStorage.calls.fetches[1].init.body.target_channel_id, "1582496400409759884");
+  assert.equal("dm_user_id" in fromStorage.calls.fetches[1].init.body, false);
+  assert.equal(fromStorage.calls.fetches[1].init.body.mention, true);
+  assert.equal(fromStorage.calls.fetches[1].init.body.mention_user_id, "owner-direct");
+  assert.equal(fromStorage.calls.fetches[1].init.body.thread.url, "https://discord.com/channels/99/777\n<@owner-direct>");
 
   fromStorage.settings.assistTargetChannelId = "<#1582496400409759999>";
   fromStorage.emit("messageCreate", {
@@ -869,8 +904,9 @@ test("assistTargetChannelId includes target_channel_id from setting or storage f
     timestamp: "2026-12-15T12:12:00.000Z",
   });
   await settle();
-  assert.equal(fromStorage.calls.fetches.length, 2);
-  assert.equal(fromStorage.calls.fetches[1].init.body.target_channel_id, "1582496400409759999");
+  assert.equal(fromStorage.calls.fetches.length, 3);
+  assert.equal(fromStorage.calls.fetches[2].init.body.target_channel_id, "1582496400409759999");
+  assert.equal(fromStorage.calls.fetches[2].init.body.mention_user_id, "owner-direct");
 });
 
 const ASSIST_URL = "http://127.0.0.1:3773/api/channels/thread-watcher/assist";
@@ -1130,8 +1166,12 @@ test("manual right-click menu action and /assist-thread scrape 50 messages and P
   const req = app.calls.fetches[0];
   assert.equal(req.url, "http://127.0.0.1:3773/api/channels/thread-watcher/assist");
   assert.equal(req.init.body.event, "thread_manual_assist");
-  assert.equal(req.init.body.target_channel_id, "1582496400409759884");
+  assert.equal("target_channel_id" in req.init.body, false);
+  assert.equal(req.init.body.dm_user_id, "owner-1");
+  assert.equal(req.init.body.mention, true);
+  assert.equal(req.init.body.mention_user_id, "owner-1");
   assert.equal(req.init.body.thread.id, "777");
+  assert.equal(req.init.body.thread.url, "https://discord.com/channels/99/777\n<@owner-1>");
   assert.equal(req.init.body.channel.id, "555");
   assert.deepEqual(req.init.body.messages.map((m) => m.id), ["m-1", "m-2"]);
   assert.ok(app.calls.toasts.some((t) => t.includes("Sent thread to Thread Assist")));
@@ -1143,9 +1183,14 @@ test("manual right-click menu action and /assist-thread scrape 50 messages and P
   assert.equal(app.calls.fetches.length, 1);
   assert.ok(replies[0].includes("Select or right-click a thread"));
 
+  app.settings.assistDirectMessage = false;
   await assistCmd.execute([], { channelId: "777", reply: (t) => replies.push(t) });
   assert.equal(app.calls.fetches.length, 2);
   assert.equal(app.calls.fetches[1].init.body.event, "thread_manual_assist");
+  assert.equal(app.calls.fetches[1].init.body.target_channel_id, "1582496400409759884");
+  assert.equal(app.calls.fetches[1].init.body.mention, true);
+  assert.equal(app.calls.fetches[1].init.body.mention_user_id, "owner-1");
+  assert.equal(app.calls.fetches[1].init.body.thread.url, "https://discord.com/channels/99/777\n<@owner-1>");
   assert.ok(replies[1].includes("Sent thread to Thread Assist"));
 });
 
@@ -1189,8 +1234,135 @@ test("addMessageAction registers Assist with this thread, triggers manual assist
 
   assert.equal(app.calls.fetches.length, 1);
   assert.equal(app.calls.fetches[0].init.body.event, "thread_manual_assist");
-  assert.equal(app.calls.fetches[0].init.body.target_channel_id, "1582496400409759884");
+  assert.equal("target_channel_id" in app.calls.fetches[0].init.body, false);
+  assert.equal(app.calls.fetches[0].init.body.dm_user_id, "owner-1");
+  assert.equal(app.calls.fetches[0].init.body.mention, true);
+  assert.equal(app.calls.fetches[0].init.body.thread.url, "https://discord.com/channels/99/777\n<@owner-1>");
+
+  app.settings.assistDirectMessage = false;
+  msgAction.onPress({ channelId: "777" });
+  await settle();
+
+  assert.equal(app.calls.fetches.length, 2);
+  assert.equal(app.calls.fetches[1].init.body.target_channel_id, "1582496400409759884");
+  assert.equal(app.calls.fetches[1].init.body.mention, true);
+  assert.equal(app.calls.fetches[1].init.body.thread.url, "https://discord.com/channels/99/777\n<@owner-1>");
 
   app.calls.unload();
   assert.ok(app.calls.removed.includes("message:Assist with this thread"));
+});
+
+test("Thread Assist defaults to DM delivery and embeds <@userId> in thread.url for zero-upgrade Chryypt-OS pings", async () => {
+  const app = load({
+    user: { id: "123456789012345678" },
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    assistTargetChannelIdStorage: "1582496400409759884",
+    responses: {
+      "/channels/777/messages?limit=50": [],
+    },
+  });
+  const assistCmd = app.calls.commands.find((c) => c.name === "assist-thread");
+
+  await assistCmd.execute([], { channelId: "777", reply: () => {} });
+  assert.equal(app.calls.fetches.length, 1);
+  const dmBody = app.calls.fetches[0].init.body;
+  assert.equal("target_channel_id" in dmBody, false);
+  assert.equal(dmBody.dm_user_id, "123456789012345678");
+  assert.equal(dmBody.mention, true);
+  assert.equal(dmBody.mention_user_id, "123456789012345678");
+  assert.equal(dmBody.thread.url, "https://discord.com/channels/99/777\n<@123456789012345678>");
+
+  app.settings.assistDirectMessage = false;
+  await assistCmd.execute([], { channelId: "777", reply: () => {} });
+  assert.equal(app.calls.fetches.length, 2);
+  const channelBody = app.calls.fetches[1].init.body;
+  assert.equal(channelBody.target_channel_id, "1582496400409759884");
+  assert.equal("dm_user_id" in channelBody, false);
+  assert.equal(channelBody.mention, true);
+  assert.equal(channelBody.mention_user_id, "123456789012345678");
+  assert.equal(channelBody.thread.url, "https://discord.com/channels/99/777\n<@123456789012345678>");
+});
+
+test("assistMentionMe switch, assistMentionUserId override (<@id>, storage, invalid fallback), and missing user ID handling", async () => {
+  // 1. Setting override with <@!id> normalizes and overrides auto-detected phoenix.user.id.
+  const settingApp = load({
+    user: { id: "111222333444555666" },
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    responses: {
+      "/channels/777/messages?limit=50": [],
+    },
+  });
+  settingApp.settings.assistMentionUserId = " <@!987654321098765432> ";
+  const settingCmd = settingApp.calls.commands.find((c) => c.name === "assist-thread");
+  await settingCmd.execute([], { channelId: "777", reply: () => {} });
+  assert.equal(settingApp.calls.fetches.length, 1);
+  assert.equal(settingApp.calls.fetches[0].init.body.mention, true);
+  assert.equal(settingApp.calls.fetches[0].init.body.mention_user_id, "987654321098765432");
+  assert.equal(settingApp.calls.fetches[0].init.body.dm_user_id, "987654321098765432");
+  assert.equal(
+    settingApp.calls.fetches[0].init.body.thread.url,
+    "https://discord.com/channels/99/777\n<@987654321098765432>"
+  );
+
+  // 2. Storage fallback works when setting is empty.
+  const storageApp = load({
+    user: { id: "111222333444555666" },
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    assistMentionUserIdStorage: "<@555666777888999000>",
+    responses: {
+      "/channels/777/messages?limit=50": [],
+    },
+  });
+  const storageCmd = storageApp.calls.commands.find((c) => c.name === "assist-thread");
+  await storageCmd.execute([], { channelId: "777", reply: () => {} });
+  assert.equal(storageApp.calls.fetches.length, 1);
+  assert.equal(storageApp.calls.fetches[0].init.body.mention_user_id, "555666777888999000");
+  assert.equal(
+    storageApp.calls.fetches[0].init.body.thread.url,
+    "https://discord.com/channels/99/777\n<@555666777888999000>"
+  );
+
+  // 3. Invalid setting logs via plog and falls back to auto-detected meId; assistMentionMe=false suppresses mention only.
+  const fallbackApp = load({
+    user: { id: "111222333444555666" },
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    responses: {
+      "/channels/777/messages?limit=50": [],
+    },
+  });
+  fallbackApp.settings.assistMentionUserId = "not-an-id";
+  const fallbackCmd = fallbackApp.calls.commands.find((c) => c.name === "assist-thread");
+  await fallbackCmd.execute([], { channelId: "777", reply: () => {} });
+  assert.equal(fallbackApp.calls.fetches.length, 1);
+  assert.ok(fallbackApp.calls.logs.some((line) => line.includes("ignored invalid assistMentionUserId")));
+  assert.equal(fallbackApp.calls.fetches[0].init.body.mention, true);
+  assert.equal(fallbackApp.calls.fetches[0].init.body.mention_user_id, "111222333444555666");
+  assert.equal(
+    fallbackApp.calls.fetches[0].init.body.thread.url,
+    "https://discord.com/channels/99/777\n<@111222333444555666>"
+  );
+
+  fallbackApp.settings.assistMentionMe = false;
+  await fallbackCmd.execute([], { channelId: "777", reply: () => {} });
+  assert.equal(fallbackApp.calls.fetches.length, 2);
+  assert.equal(fallbackApp.calls.fetches[1].init.body.mention, false);
+  assert.equal("mention_user_id" in fallbackApp.calls.fetches[1].init.body, false);
+  assert.equal(fallbackApp.calls.fetches[1].init.body.dm_user_id, "111222333444555666");
+  assert.equal(fallbackApp.calls.fetches[1].init.body.thread.url, "https://discord.com/channels/99/777");
+
+  // 4. Missing both phoenix.user and /users/@me avoids empty <@> mention and omits dm_user_id.
+  const noUserApp = load({
+    omitCurrentUser: true,
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    responses: {
+      "/channels/777/messages?limit=50": [],
+    },
+  });
+  const noUserCmd = noUserApp.calls.commands.find((c) => c.name === "assist-thread");
+  await noUserCmd.execute([], { channelId: "777", reply: () => {} });
+  assert.equal(noUserApp.calls.fetches.length, 1);
+  assert.equal(noUserApp.calls.fetches[0].init.body.mention, false);
+  assert.equal("mention_user_id" in noUserApp.calls.fetches[0].init.body, false);
+  assert.equal("dm_user_id" in noUserApp.calls.fetches[0].init.body, false);
+  assert.equal(noUserApp.calls.fetches[0].init.body.thread.url, "https://discord.com/channels/99/777");
 });

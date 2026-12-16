@@ -12,7 +12,7 @@ A [Sunbird](https://github.com/sunbird-tools/sunbird) plugin for Discord Phoenix
 - **Reopened thread detection:** optionally alerts when an archived thread in a watched channel is unarchived, while ignoring routine renames and edits.
 - **Actionable notifications & quick jump:** shows a native Sunbird notification banner (`phoenix.ui.notify`) with thread title, author, channel, and tags — clicking it opens `discord://discord.com/channels/<guild>/<thread>` (falling back to clipboard copy when `openUrl` is unavailable), plus an optional toast.
 - **Joined-thread sync (optional):** keeps the local Chryypt-OS server up to date with the threads you have joined under watched channels, so your agent can read them on demand. See [Thread sync](#thread-sync).
-- **Thread Assist (optional):** right-click a thread and pick **Assist with this thread**, long-press/click the message action **Assist with this thread**, or run `/assist-thread` inside it to send its last 50 messages to the AI assist webhook for coaching notes (routed to your configured **AI assist target channel ID** or DMs). Automatic assist on reply is off unless you turn it on.
+- **Thread Assist (optional):** right-click a thread and pick **Assist with this thread**, long-press/click the message action **Assist with this thread**, or run `/assist-thread` inside it to send its last 50 messages to the AI assist webhook for coaching notes. Replies default to DMs and include a `<@userId>` mention auto-detected from your Discord session (with settings to override the user ID, toggle mentions, or route to an **AI assist target channel ID** instead). Automatic assist on reply is off unless you turn it on.
 - **Optional webhook notifier:** configure an `http://` or `https://` Webhook URL to POST a compact JSON payload on every matched thread, with a **Test webhook** button in Settings.
 
 ## Install
@@ -52,7 +52,10 @@ Permissions in the header are space-separated (`discord gateway http`).
 | Webhook URL | empty | Optional `http://` or `https://` endpoint to receive matched thread JSON POSTs. |
 | AI assist webhook URL | empty | Local Chryypt-OS assist endpoint, used by manual and auto assist. Also decides where thread sync posts. |
 | Auto-assist on reply | off | Also trigger Thread Assist whenever you reply in a thread under a watched channel. |
-| AI assist target channel ID | empty | Discord channel that receives assist drafts instead of DMs. |
+| Mention me on Thread Assist | on | Include a `<@userId>` ping on every Thread Assist reply (both DMs and target channels), auto-detected from your Discord session. |
+| AI assist mention user ID | empty | Optional Discord user ID (or `<@id>`) to mention instead of your auto-detected Discord session ID. |
+| DM me on Thread Assist | on | Deliver Thread Assist replies directly to your DMs instead of the configured target channel. |
+| AI assist target channel ID | empty | Discord channel that receives assist drafts when **DM me on Thread Assist** is turned off. |
 | Sync joined threads to Chryypt-OS | on | Send snapshots of threads you have joined under watched channels to the host of the AI assist webhook URL. Turn off to stop sending. |
 | Test webhook | button | Sends a `thread_watcher_test` JSON POST to verify your Webhook URL. |
 

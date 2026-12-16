@@ -1,15 +1,16 @@
 // @description Watch channels and forums for new or reopened threads with click-to-jump notifications and optional webhook alerts
-// @version 0.1.3
+// @version 0.1.4
 // @author Ry0x7
 // @permissions discord gateway http
 
 "use strict";
 
-const VERSION = "0.1.3";
+const VERSION = "0.1.4";
 const STORE_KEY = "threadWatcher:channels:v1";
 const WATCHED_KEY = "threadWatcher:watchedIds:v1";
 const ASSIST_WEBHOOK_KEY = "threadWatcher:assistWebhookUrl:v1";
 const ASSIST_TARGET_CHANNEL_KEY = "threadWatcher:assistTargetChannelId:v1";
+const ASSIST_MENTION_USER_KEY = "threadWatcher:assistMentionUserId:v1";
 const THREAD_TYPES = [11, 12];
 const MAX_TRACKED = 500;
 const STALE_CREATE_MS = 5 * 60 * 1000;
@@ -94,10 +95,28 @@ const settings = phoenix.settings.define({
     description: "Automatically trigger Thread Assist whenever you reply in a thread under a watched channel.",
     default: false,
   },
+  assistMentionMe: {
+    type: "switch",
+    title: "Mention me on Thread Assist",
+    description: "Include a <@userId> ping on every Thread Assist reply (both DMs and target channels), auto-detected from your Discord session.",
+    default: true,
+  },
+  assistMentionUserId: {
+    type: "text",
+    title: "AI assist mention user ID (optional)",
+    description: "Optional Discord user ID (or <@id>) to mention instead of your auto-detected Discord session ID.",
+    default: "",
+  },
+  assistDirectMessage: {
+    type: "switch",
+    title: "DM me on Thread Assist",
+    description: "Deliver Thread Assist replies directly to your DMs instead of the configured target channel.",
+    default: true,
+  },
   assistTargetChannelId: {
     type: "text",
     title: "AI assist target channel ID (optional)",
-    description: "Optional Discord channel ID to receive AI assist drafts instead of DMs.",
+    description: "Optional Discord channel ID to receive AI assist drafts when DM me on Thread Assist is turned off.",
     default: "",
   },
   testWebhook: {
@@ -334,6 +353,44 @@ function getAssistTargetChannelId() {
       // Ignore storage read errors.
     }
   }
+  return "";
+}
+
+function parseDiscordUserId(raw) {
+  const trimmed = (raw == null ? "" : String(raw)).trim();
+  if (!trimmed) return "";
+  const stripped = trimmed.replace(/^<@!?(\d+)>$/, "$1");
+  return /^\d+$/.test(stripped) ? stripped : null;
+}
+
+function getAssistMentionUserOverride() {
+  const fromSetting = parseDiscordUserId(settings.assistMentionUserId);
+  if (fromSetting) return fromSetting;
+  if (fromSetting === null) {
+    plog("thread-watcher ignored invalid assistMentionUserId (expected numeric Discord user ID or <@id>)");
+  }
+  if (phoenix.storage && typeof phoenix.storage.get === "function") {
+    try {
+      const stored = phoenix.storage.get(ASSIST_MENTION_USER_KEY);
+      if (typeof stored === "string" || typeof stored === "number") {
+        const fromStorage = parseDiscordUserId(stored);
+        if (fromStorage) return fromStorage;
+        if (fromStorage === null) {
+          plog("thread-watcher ignored invalid stored assistMentionUserId");
+        }
+      }
+    } catch (err) {
+      // Ignore storage read errors.
+    }
+  }
+  return "";
+}
+
+function resolveAssistMentionUserId(meId) {
+  const override = getAssistMentionUserOverride();
+  if (override) return override;
+  const auto = (meId == null ? "" : String(meId)).trim();
+  if (auto && !/[\s<>]/.test(auto)) return auto;
   return "";
 }
 
@@ -941,15 +998,25 @@ async function postThreadAssist(ch, options) {
   const resolvedTags = appliedTags.map((tagId) => channelMeta.tags[tagId]).filter(Boolean);
   const resolvedGuildId = guildId || channelMeta.guildId || "";
 
-  const targetChannelId = getAssistTargetChannelId();
+  const directMessage = settings.assistDirectMessage !== false;
+  const targetChannelId = directMessage ? "" : getAssistTargetChannelId();
+  const mentionUserId = resolveAssistMentionUserId(options.meId);
+  const shouldMention = settings.assistMentionMe !== false && Boolean(mentionUserId);
+  const rawThreadUrl = threadWebUrl(resolvedGuildId, channelId);
+  const assistThreadUrl = shouldMention
+    ? rawThreadUrl
+      ? rawThreadUrl + "\n<@" + mentionUserId + ">"
+      : "<@" + mentionUserId + ">"
+    : rawThreadUrl;
   const assistPayload = {
     event: options.event,
     plugin: "thread-watcher",
     version: VERSION,
+    mention: shouldMention,
     thread: {
       id: channelId,
       name: String(ch.name || "untitled thread"),
-      url: threadWebUrl(resolvedGuildId, channelId),
+      url: assistThreadUrl,
       deep_link: threadDeepLink(resolvedGuildId, channelId),
       owner_id: String(ch.owner_id || ""),
       tags: resolvedTags,
@@ -968,6 +1035,8 @@ async function postThreadAssist(ch, options) {
     bot_messages: messages.filter((m) => m.author_is_bot),
     timestamp: new Date().toISOString(),
   };
+  if (shouldMention) assistPayload.mention_user_id = mentionUserId;
+  if (directMessage && mentionUserId) assistPayload.dm_user_id = mentionUserId;
   if (options.triggerRoot) {
     assistPayload.trigger_message = formatScrapedMessage(options.triggerRoot, options.meId, requesterId);
   }
