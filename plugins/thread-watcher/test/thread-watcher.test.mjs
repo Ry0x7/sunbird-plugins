@@ -1219,6 +1219,21 @@ test("assistThread surfaces 202 ignored/skipped responses and delivery targets i
   assert.equal(targetedReplies[0], "Sent thread to Thread Assist (1582496400409759884).");
 });
 
+test("assistThread points a draft_generation_unavailable failure at the text generation model", async () => {
+  const app = load({
+    user: { id: "owner-1" },
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    fetchOk: false,
+    fetchStatus: 503,
+    fetchBody: { ok: false, error: "draft_generation_unavailable" },
+  });
+  const cmd = app.calls.commands.find((c) => c.name === "assist-thread");
+  const replies = [];
+  await cmd.execute([], { channelId: "777", reply: (t) => replies.push(t) });
+  assert.match(replies[0], /text generation model/);
+  assert.doesNotMatch(replies[0], /webhook URL/);
+});
+
 test("addMessageAction registers Assist with this thread, triggers manual assist, and cleans up on unload", async () => {
   const app = load({
     withMessageAction: true,
