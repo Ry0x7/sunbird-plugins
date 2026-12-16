@@ -827,8 +827,31 @@ function onThreadListSync(payload) {
   if (getSyncUrl() !== "") runBackground(() => syncThreads(threads));
 }
 
-function formatScrapedMessage(msg, ownerUserId) {
+function isBotMessage(msg) {
+  return Boolean((msg && msg.author && msg.author.bot) || (msg && msg.webhook_id));
+}
+
+function resolveRequesterId(rawMessages, threadOwnerId, meId) {
+  const humans = (Array.isArray(rawMessages) ? rawMessages : []).filter((m) => m && !isBotMessage(m));
+  const owner = String(threadOwnerId || "");
+  if (owner && humans.some((m) => m.author && String(m.author.id || "") === owner)) return owner;
+  const me = String(meId || "");
+  const firstOther = humans.find((m) => m.author && m.author.id && (!me || String(m.author.id) !== me));
+  if (firstOther) return String(firstOther.author.id);
+  const firstHuman = humans.find((m) => m.author && m.author.id);
+  return firstHuman ? String(firstHuman.author.id) : "";
+}
+
+function messageRole(msg, requesterId) {
+  if (isBotMessage(msg)) return "bot";
   const authorId = String((msg && msg.author && msg.author.id) || "");
+  if (requesterId && authorId === requesterId) return "requester";
+  return "staff_or_other";
+}
+
+function formatScrapedMessage(msg, ownerUserId, requesterId) {
+  const authorId = String((msg && msg.author && msg.author.id) || "");
+  const isBot = isBotMessage(msg);
   const attachments = Array.isArray(msg && msg.attachments)
     ? msg.attachments.map((att) => ({
         filename: String((att && att.filename) || ""),
@@ -847,7 +870,9 @@ function formatScrapedMessage(msg, ownerUserId) {
     id: String((msg && msg.id) || ""),
     author_id: authorId,
     author: displayName(msg && msg.author) || (authorId ? "user " + authorId : "unknown"),
-    is_owner: Boolean(ownerUserId && authorId === ownerUserId),
+    author_is_bot: isBot,
+    role: messageRole(msg, requesterId),
+    is_owner: Boolean(!isBot && ownerUserId && authorId === ownerUserId),
     timestamp: String((msg && msg.timestamp) || ""),
     content: String((msg && msg.content) || ""),
     attachments: attachments,
@@ -906,7 +931,9 @@ async function handleOwnerThreadReply(root) {
   if (messageId && !list.some((m) => m && String(m.id) === messageId)) {
     list.push(root);
   }
-  const messages = list.map((m) => formatScrapedMessage(m, meId));
+  const requesterId = resolveRequesterId(list, ch.owner_id, meId);
+  const messages = list.map((m) => formatScrapedMessage(m, meId, requesterId));
+  const botMessages = messages.filter((m) => m.author_is_bot);
   const resolvedTags = appliedTags.map((tagId) => channelMeta.tags[tagId]).filter(Boolean);
   const resolvedGuildId = guildId || channelMeta.guildId || "";
 
@@ -932,8 +959,9 @@ async function handleOwnerThreadReply(root) {
       id: resolvedGuildId,
       name: channelMeta.guildName || "",
     },
-    trigger_message: formatScrapedMessage(root, meId),
+    trigger_message: formatScrapedMessage(root, meId, requesterId),
     messages: messages,
+    bot_messages: botMessages,
     timestamp: new Date().toISOString(),
   });
 }
@@ -1007,8 +1035,9 @@ async function syncThreadObject(ch, budget) {
   const channelMeta = await getChannelMeta(parentId, appliedTags.length > 0, guildId);
   if (unloaded) return;
   const resolvedGuildId = guildId || channelMeta.guildId || "";
+  const requesterId = resolveRequesterId(list, ch.owner_id, meId);
   const messages = list.map((msg) => {
-    const out = formatScrapedMessage(msg, meId);
+    const out = formatScrapedMessage(msg, meId, requesterId);
     delete out.author_id;
     return out;
   });
@@ -1029,9 +1058,13 @@ async function syncThreadObject(ch, budget) {
     channel: { id: parentId, name: channelMeta.name || parentId },
     guild: { id: resolvedGuildId, name: channelMeta.guildName || "" },
     messages: messages,
+    bot_messages: messages.filter((m) => m.author_is_bot),
     timestamp: new Date().toISOString(),
   };
-  while (messages.length > 1 && JSON.stringify(payload).length > SYNC_MAX_BYTES) messages.shift();
+  while (messages.length > 1 && JSON.stringify(payload).length > SYNC_MAX_BYTES) {
+    messages.shift();
+    payload.bot_messages = messages.filter((m) => m.author_is_bot);
+  }
 
   if (await postWebhook(url, payload)) {
     syncState.set(threadId, { key: key, at: Date.now() });

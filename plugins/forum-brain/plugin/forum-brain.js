@@ -208,6 +208,57 @@ function hydrateContent(content, authors, channels, roles) {
 
 // ---------------------------------------------------------------- markdown
 
+function isBotMessage(m) {
+  return Boolean((m && m.author && m.author.bot) || (m && m.webhook_id));
+}
+
+function resolveRequesterId(messages, threadOwnerId) {
+  const humans = messages.filter((m) => !isBotMessage(m));
+  const owner = String(threadOwnerId || "");
+  if (owner && humans.some((m) => m.author && String(m.author.id || "") === owner)) return owner;
+  const firstHuman = humans.find((m) => m.author && m.author.id);
+  return firstHuman ? String(firstHuman.author.id) : "";
+}
+
+function messageRole(m, requesterId) {
+  if (isBotMessage(m)) return "bot";
+  const authorId = String((m && m.author && m.author.id) || "");
+  if (requesterId && authorId === requesterId) return "requester";
+  return "staff_or_other";
+}
+
+function formatMarkdownMessage(m, msgAuthors, authors, channels, roles) {
+  const block = [];
+  block.push("**" + displayName(m.author) + "** · " + m.timestamp + (m.edited_timestamp ? " · edited" : ""));
+  if (m.type === 19 && m.message_reference && m.message_reference.message_id) {
+    const refId = m.message_reference.message_id;
+    const refName = msgAuthors.get(refId);
+    block.push("> reply to " + (refName ? "@" + refName : "message " + refId));
+  }
+  const content = hydrateContent(m.content, authors, channels, roles);
+  if (content) block.push(content);
+  for (const a of m.attachments || []) {
+    block.push(
+      "- attachment: " + a.filename + " · " + (a.content_type || "file") + " · " +
+        fmtSize(a.size) + " · " + a.url
+    );
+  }
+  for (const e of m.embeds || []) {
+    const head = (e.title ? e.title : "") + (e.url ? " · " + e.url : "");
+    block.push("- embed: " + (head || e.type || "embed") + (e.description ? "\n  " + e.description : ""));
+  }
+  if (settings.includeReactions && m.reactions && m.reactions.length > 0) {
+    const parts = [];
+    for (const r of m.reactions) {
+      const emoji = r.emoji || {};
+      const label = emoji.id ? ":" + (emoji.name || "emoji") + ":" : emoji.name || "?";
+      parts.push(label + " ×" + r.count);
+    }
+    block.push("*reactions: " + parts.join(" · ") + "*");
+  }
+  return block.join("\n\n");
+}
+
 function buildThreadDoc(input) {
   const guild = input.guild;
   const channel = input.channel;
@@ -221,7 +272,7 @@ function buildThreadDoc(input) {
   const msgAuthors = new Map(); // message id -> display name, for reply chains
   for (const m of messages) {
     msgAuthors.set(m.id, displayName(m.author));
-    if (m.author && m.author.bot && !settings.includeBots) continue;
+    if (isBotMessage(m) && !settings.includeBots) continue;
     const hasContent = m.content && String(m.content).trim() !== "";
     const hasAttachments = m.attachments && m.attachments.length > 0;
     const hasEmbeds = m.embeds && m.embeds.length > 0;
@@ -235,6 +286,14 @@ function buildThreadDoc(input) {
     if (participants.indexOf(name) === -1) participants.push(name);
   }
 
+  const humanMessages = rendered.filter((m) => !isBotMessage(m));
+  const botMessages = rendered.filter((m) => isBotMessage(m));
+  const requesterId = resolveRequesterId(rendered, thread.owner_id);
+  const requesterMsg =
+    humanMessages.find((m) => m.author && String(m.author.id || "") === requesterId) ||
+    humanMessages[0] ||
+    null;
+
   const first = rendered[0];
   const last = rendered[rendered.length - 1];
   const meta = thread.thread_metadata || {};
@@ -246,6 +305,7 @@ function buildThreadDoc(input) {
   const lastIso = last ? last.timestamp : createdIso;
   const date = createdIso ? createdIso.slice(0, 10) : "";
   const title = String(thread.name || "untitled thread");
+  const requesterName = requesterMsg ? displayName(requesterMsg.author) : "";
 
   const lines = [];
   lines.push("---");
@@ -255,7 +315,7 @@ function buildThreadDoc(input) {
   lines.push("channel: " + yamlString(channel.name));
   lines.push("channel_type: " + (channel.type === 16 ? '"media"' : '"forum"'));
   lines.push("thread_id: " + yamlString(thread.id));
-  lines.push("thread_author: " + yamlString(first ? displayName(first.author) : ""));
+  lines.push("thread_author: " + yamlString(requesterName));
   lines.push("created: " + yamlString(createdIso));
   lines.push("last_message: " + yamlString(lastIso));
   lines.push("archived: " + (meta.archived ? "true" : "false"));
@@ -270,41 +330,27 @@ function buildThreadDoc(input) {
   lines.push("");
   lines.push(
     "> Forum post in **" + guild.name + " #" + channel.name + "** by **" +
-      (first ? displayName(first.author) : "unknown") + "**. " + rendered.length + " messages."
+      (requesterName || "unknown") + "**. " + rendered.length + " messages."
   );
   lines.push("");
 
-  for (const m of rendered) {
-    const block = [];
-    block.push("**" + displayName(m.author) + "** · " + m.timestamp + (m.edited_timestamp ? " · edited" : ""));
-    if (m.type === 19 && m.message_reference && m.message_reference.message_id) {
-      const refId = m.message_reference.message_id;
-      const refName = msgAuthors.get(refId);
-      block.push("> reply to " + (refName ? "@" + refName : "message " + refId));
-    }
-    const content = hydrateContent(m.content, authors, channels, roles);
-    if (content) block.push(content);
-    for (const a of m.attachments || []) {
-      block.push(
-        "- attachment: " + a.filename + " · " + (a.content_type || "file") + " · " +
-          fmtSize(a.size) + " · " + a.url
-      );
-    }
-    for (const e of m.embeds || []) {
-      const head = (e.title ? e.title : "") + (e.url ? " · " + e.url : "");
-      block.push("- embed: " + (head || e.type || "embed") + (e.description ? "\n  " + e.description : ""));
-    }
-    if (settings.includeReactions && m.reactions && m.reactions.length > 0) {
-      const parts = [];
-      for (const r of m.reactions) {
-        const emoji = r.emoji || {};
-        const label = emoji.id ? ":" + (emoji.name || "emoji") + ":" : emoji.name || "?";
-        parts.push(label + " ×" + r.count);
-      }
-      block.push("*reactions: " + parts.join(" · ") + "*");
-    }
-    lines.push(block.join("\n\n"));
+  for (const m of humanMessages) {
+    lines.push(formatMarkdownMessage(m, msgAuthors, authors, channels, roles));
     lines.push("");
+  }
+
+  if (humanMessages.length === 0 && botMessages.length > 0) {
+    lines.push("*No human messages were found in this thread.*");
+    lines.push("");
+  }
+
+  if (botMessages.length > 0) {
+    lines.push("### Bot / Automated Context");
+    lines.push("");
+    for (const m of botMessages) {
+      lines.push(formatMarkdownMessage(m, msgAuthors, authors, channels, roles));
+      lines.push("");
+    }
   }
 
   if (rendered.length === 0) {
@@ -330,6 +376,7 @@ function buildThreadDoc(input) {
       tags: tags,
       createdIso: createdIso,
       lastIso: lastIso,
+      requesterId: requesterId,
     }),
     meta: {
       guild_id: guild.id,
@@ -348,6 +395,8 @@ function buildChryyptSnapshot(input, rendered, info) {
   const messages = rendered.slice(-CHRYYPT_SYNC_LIMIT).map((m) => ({
     id: String(m.id || ""),
     author: displayName(m.author),
+    author_is_bot: isBotMessage(m),
+    role: messageRole(m, info.requesterId),
     is_owner: false,
     timestamp: String(m.timestamp || ""),
     content: hydrateContent(m.content, input.authors, input.channels, input.roles),
@@ -385,10 +434,12 @@ function buildChryyptSnapshot(input, rendered, info) {
       name: String((guild && guild.name) || ""),
     },
     messages: messages,
+    bot_messages: messages.filter((m) => m.author_is_bot),
     timestamp: new Date().toISOString(),
   };
   while (messages.length > 1 && JSON.stringify(payload).length > CHRYYPT_SYNC_MAX_BYTES) {
     messages.shift();
+    payload.bot_messages = messages.filter((m) => m.author_is_bot);
   }
   return payload;
 }
