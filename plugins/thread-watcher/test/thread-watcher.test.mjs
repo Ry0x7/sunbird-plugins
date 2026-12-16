@@ -16,6 +16,7 @@ async function settle(times = 10) {
 function load(overrides = {}) {
   const calls = {
     menuActions: [],
+    messageActions: [],
     commands: [],
     events: [],
     paths: [],
@@ -134,11 +135,24 @@ function load(overrides = {}) {
         calls.menuActions.push(opts);
         return () => calls.removed.push(opts.label);
       },
+      ...(overrides.withMessageAction
+        ? {
+            addMessageAction: (opts) => {
+              calls.messageActions.push(opts);
+              return () => calls.removed.push("message:" + opts.label);
+            },
+          }
+        : {}),
     },
     fetch: async (url, init) => {
       if (overrides.fetchThrows) throw new Error("connect ECONNREFUSED");
       calls.fetches.push({ url, init });
-      return reply(overrides.fetchStatus ?? 200, { ok: true });
+      const status = overrides.fetchStatus ?? 200;
+      const body =
+        typeof overrides.fetchResponse === "function"
+          ? overrides.fetchResponse(url, init)
+          : (overrides.fetchBody ?? { ok: true });
+      return reply(status, body);
     },
   };
 
@@ -1133,4 +1147,50 @@ test("manual right-click menu action and /assist-thread scrape 50 messages and P
   assert.equal(app.calls.fetches.length, 2);
   assert.equal(app.calls.fetches[1].init.body.event, "thread_manual_assist");
   assert.ok(replies[1].includes("Sent thread to Thread Assist"));
+});
+
+test("assistThread surfaces 202 ignored/skipped responses and delivery targets instead of silent success", async () => {
+  const ignoredApp = load({
+    user: { id: "owner-1" },
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    fetchBody: { ok: true, ignored: true, reason: "reply_only" },
+  });
+  const ignoredCmd = ignoredApp.calls.commands.find((c) => c.name === "assist-thread");
+  const ignoredReplies = [];
+  await ignoredCmd.execute([], { channelId: "777", reply: (t) => ignoredReplies.push(t) });
+  assert.ok(ignoredReplies[0].includes("ignored by server (reply_only)"));
+  assert.ok(ignoredReplies[0].includes("Update or restart Chryypt-OS"));
+
+  const targetedApp = load({
+    user: { id: "owner-1" },
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    assistTargetChannelIdStorage: "1582496400409759884",
+    fetchBody: { ok: true, delivered: true, target: "1582496400409759884" },
+  });
+  const targetedCmd = targetedApp.calls.commands.find((c) => c.name === "assist-thread");
+  const targetedReplies = [];
+  await targetedCmd.execute([], { channelId: "777", reply: (t) => targetedReplies.push(t) });
+  assert.equal(targetedReplies[0], "Sent thread to Thread Assist (1582496400409759884).");
+});
+
+test("addMessageAction registers Assist with this thread, triggers manual assist, and cleans up on unload", async () => {
+  const app = load({
+    withMessageAction: true,
+    user: { id: "owner-1" },
+    assistWebhookUrlStorage: "http://127.0.0.1:3773/api/channels/thread-watcher/assist",
+    assistTargetChannelIdStorage: "1582496400409759884",
+  });
+  assert.equal(app.calls.messageActions.length, 1);
+  const msgAction = app.calls.messageActions[0];
+  assert.equal(msgAction.label, "Assist with this thread");
+
+  msgAction.onPress({ channelId: "777" });
+  await settle();
+
+  assert.equal(app.calls.fetches.length, 1);
+  assert.equal(app.calls.fetches[0].init.body.event, "thread_manual_assist");
+  assert.equal(app.calls.fetches[0].init.body.target_channel_id, "1582496400409759884");
+
+  app.calls.unload();
+  assert.ok(app.calls.removed.includes("message:Assist with this thread"));
 });

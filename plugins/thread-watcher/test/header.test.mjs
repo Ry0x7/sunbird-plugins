@@ -30,6 +30,12 @@ test("header carries description, version and author Sunbird shows at install", 
   for (const key of ["description", "version", "author"]) {
     assert.ok(HEADER.some((l) => l.startsWith("// @" + key + " ")), "missing @" + key);
   }
+  const headerVersion = HEADER.find((l) => l.startsWith("// @version "))
+    ?.replace(/^\/\/ @version\s+/, "")
+    .trim();
+  const runtimeMatch = SOURCE.match(/^const VERSION = "([^"]+)";$/m);
+  assert.ok(runtimeMatch, "const VERSION must be declared");
+  assert.equal(headerVersion, runtimeMatch[1], "@version header must match runtime VERSION");
 });
 
 test("plugin loads cleanly on minimal builds missing log, sleep, fetch, and optional UI APIs", () => {

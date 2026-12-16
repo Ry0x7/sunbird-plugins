@@ -12,7 +12,7 @@ A [Sunbird](https://github.com/sunbird-tools/sunbird) plugin for Discord Phoenix
 - **Reopened thread detection:** optionally alerts when an archived thread in a watched channel is unarchived, while ignoring routine renames and edits.
 - **Actionable notifications & quick jump:** shows a native Sunbird notification banner (`phoenix.ui.notify`) with thread title, author, channel, and tags — clicking it opens `discord://discord.com/channels/<guild>/<thread>` (falling back to clipboard copy when `openUrl` is unavailable), plus an optional toast.
 - **Joined-thread sync (optional):** keeps the local Chryypt-OS server up to date with the threads you have joined under watched channels, so your agent can read them on demand. See [Thread sync](#thread-sync).
-- **Thread Assist (optional):** right-click a thread and pick **Assist with this thread**, or run `/assist-thread` inside it, to send its last 50 messages to the AI assist webhook for a draft reply. Automatic assist on reply is off unless you turn it on.
+- **Thread Assist (optional):** right-click a thread and pick **Assist with this thread**, long-press/click the message action **Assist with this thread**, or run `/assist-thread` inside it to send its last 50 messages to the AI assist webhook for coaching notes (routed to your configured **AI assist target channel ID** or DMs). Automatic assist on reply is off unless you turn it on.
 - **Optional webhook notifier:** configure an `http://` or `https://` Webhook URL to POST a compact JSON payload on every matched thread, with a **Test webhook** button in Settings.
 
 ## Install

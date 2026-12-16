@@ -1,11 +1,11 @@
 // @description Watch channels and forums for new or reopened threads with click-to-jump notifications and optional webhook alerts
-// @version 0.1.0
+// @version 0.1.3
 // @author Ry0x7
 // @permissions discord gateway http
 
 "use strict";
 
-const VERSION = "0.1.2";
+const VERSION = "0.1.3";
 const STORE_KEY = "threadWatcher:channels:v1";
 const WATCHED_KEY = "threadWatcher:watchedIds:v1";
 const ASSIST_WEBHOOK_KEY = "threadWatcher:assistWebhookUrl:v1";
@@ -571,10 +571,10 @@ function playNotificationSound() {
   }
 }
 
-async function postWebhook(url, payload) {
+async function postJson(url, payload) {
   if (typeof phoenix.fetch !== "function") {
     plog("thread-watcher webhook skipped: phoenix.fetch unavailable");
-    return false;
+    return { ok: false, status: 0, body: null };
   }
   try {
     const res = await phoenix.fetch(url, {
@@ -582,13 +582,22 @@ async function postWebhook(url, payload) {
       headers: { "content-type": "application/json" },
       body: payload,
     });
-    if (res && res.status >= 200 && res.status < 300) return true;
-    plog("thread-watcher webhook returned HTTP " + (res ? res.status : "unknown"));
-    return false;
+    const status = res && typeof res.status === "number" ? res.status : 0;
+    const body = await safeJson(res);
+    if (status >= 200 && status < 300) {
+      return { ok: true, status: status, body: body };
+    }
+    plog("thread-watcher webhook returned HTTP " + (status || "unknown"));
+    return { ok: false, status: status, body: body };
   } catch (err) {
     plog("thread-watcher webhook failed: " + ((err && err.message) || err));
-    return false;
+    return { ok: false, status: 0, body: null };
   }
+}
+
+async function postWebhook(url, payload) {
+  const res = await postJson(url, payload);
+  return res.ok;
 }
 
 async function sendTestWebhook() {
@@ -963,7 +972,7 @@ async function postThreadAssist(ch, options) {
     assistPayload.trigger_message = formatScrapedMessage(options.triggerRoot, options.meId, requesterId);
   }
   if (targetChannelId) assistPayload.target_channel_id = targetChannelId;
-  return await postWebhook(options.assistUrl, assistPayload);
+  return await postJson(options.assistUrl, assistPayload);
 }
 
 async function assistThread(channelId, replyFn) {
@@ -996,7 +1005,7 @@ async function assistThread(channelId, replyFn) {
   const meId = await resolveCurrentUserId();
   if (unloaded) return;
 
-  const ok = await postThreadAssist(ch, {
+  const res = await postThreadAssist(ch, {
     event: "thread_manual_assist",
     assistUrl: assistUrl,
     meId: meId,
@@ -1005,12 +1014,33 @@ async function assistThread(channelId, replyFn) {
     triggerMessageId: "",
   });
   if (!unloaded) {
-    say(ok ? "Sent thread to Thread Assist." : "Thread Assist failed. Check webhook URL and receiver logs.");
+    if (!res.ok) {
+      const detail =
+        (res.body && (res.body.error || res.body.message)) ||
+        (res.status ? "HTTP " + res.status : "");
+      say(
+        "Thread Assist failed" +
+          (detail ? " (" + detail + ")" : "") +
+          ". Check webhook URL and receiver logs."
+      );
+    } else if (res.body && res.body.ignored) {
+      say(
+        "Thread Assist was ignored by server (" +
+          (res.body.reason || "unsupported") +
+          "). Update or restart Chryypt-OS."
+      );
+    } else if (res.body && res.body.skipped) {
+      say("Thread Assist skipped (" + (res.body.reason || "duplicate") + ").");
+    } else if (res.body && res.body.target) {
+      say("Sent thread to Thread Assist (" + res.body.target + ").");
+    } else {
+      say("Sent thread to Thread Assist.");
+    }
   }
 }
 
 async function handleOwnerThreadReply(root) {
-  if (unloaded || !settings.autoAssistOnReply) return;
+  if (unloaded || settings.autoAssistOnReply !== true) return;
   const assistUrl = getAssistWebhookUrl();
   if (!assistUrl) {
     if (assistUrl === null) {
@@ -1215,7 +1245,7 @@ function onMessageCreate(payload) {
   const threadParent = parentOfThread.get(String(root.channel_id || ""));
   if (threadParent && isWatchedId(threadParent)) queueThreadSync(String(root.channel_id));
   if (
-    settings.autoAssistOnReply &&
+    settings.autoAssistOnReply === true &&
     root.channel_id &&
     root.author &&
     root.author.id &&
@@ -1416,6 +1446,18 @@ if (phoenix.ui && typeof phoenix.ui.addMenuAction === "function") {
       target: "channel",
       label: "Assist with this thread",
       visible: (ctx) => Boolean(ctx && (ctx.channelId || ctx.id)),
+      onPress: (ctx) => {
+        const id = (ctx && (ctx.channelId || ctx.id)) || "";
+        runBackground(() => assistThread(id, null));
+      },
+    })
+  );
+}
+
+if (phoenix.ui && typeof phoenix.ui.addMessageAction === "function") {
+  removers.push(
+    phoenix.ui.addMessageAction({
+      label: "Assist with this thread",
       onPress: (ctx) => {
         const id = (ctx && (ctx.channelId || ctx.id)) || "";
         runBackground(() => assistThread(id, null));
