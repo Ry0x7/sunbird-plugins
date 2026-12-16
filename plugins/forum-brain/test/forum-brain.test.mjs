@@ -277,7 +277,7 @@ test("export-forum exports every thread with hydrated, AI-readable markdown", as
   assert.match(md, /^message_count: 3$/m);
   assert.match(md, /^participants: \["Sika", "carl-bot \(bot\)", "chryypt"\]$/m);
   assert.match(md, /^tags: \["solved"\]$/m);
-  assert.match(md, /^exported_by: "forum-brain 0\.1\.5"$/m);
+  assert.match(md, /^exported_by: "forum-brain 0\.1\.6"$/m);
   assert.match(md, /^# Fixing the flux capacitor noise$/m);
   assert.match(md, /\*\*Sika\*\* · 2026-12-01T10:00:00\.000\+00:00 · edited/);
   assert.match(md, /Ping @Sika in #hardware-help for role @mod/);
@@ -547,6 +547,33 @@ test("Chryypt-OS sync failure does not abort local receiver export", async () =>
   await command(env, "export-forum").execute("", makeCtx(env, "555"));
   assert.equal(env.posts.filter((p) => p.url.endsWith("/thread")).length, 2);
   assert.ok(env.replies.some((r) => r.includes("Exported 2, skipped 0, failed 0")));
+});
+
+test("a thread whose Chryypt-OS sync failed is retried on the next run instead of skipped", async () => {
+  const env = loadPlugin();
+  env.settingsValues.chryyptUrl = "http://127.0.0.1:3773";
+  // Both threads were marked done earlier; this forced re-export runs while Chryypt-OS is down.
+  env.storageMap.set("lastExport:777", "900");
+  env.storageMap.set("lastExport:888", "870");
+  env.settingsValues.skipUnchanged = false;
+  const origFetch = env.mockPhoenix.fetch;
+  let down = true;
+  env.mockPhoenix.fetch = async (url, init) => {
+    if (down && url.includes("forum-brain/sync")) throw new Error("connect ECONNREFUSED");
+    return origFetch(url, init);
+  };
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+
+  down = false;
+  env.settingsValues.skipUnchanged = true;
+  env.replies.length = 0;
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.equal(env.posts.filter((p) => p.url.endsWith("forum-brain/sync")).length, 2, "both threads reach Chryypt-OS");
+  assert.ok(env.replies.some((r) => r.includes("Exported 2, skipped 0, failed 0")), env.replies.join(" | "));
+
+  env.replies.length = 0;
+  await command(env, "export-forum").execute("", makeCtx(env, "555"));
+  assert.ok(env.replies.some((r) => r.includes("Exported 0, skipped 2, failed 0")), env.replies.join(" | "));
 });
 
 // -------------------------------------------------- forum discovery & menu regressions
