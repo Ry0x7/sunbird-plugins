@@ -1,11 +1,11 @@
 // @description Export Discord forum threads as AI-readable Markdown into your brain system via a local receiver
-// @version 0.1.5
+// @version 0.1.6
 // @author Ry0x7
 // @permissions discord http
 
 "use strict";
 
-const PLUGIN_VERSION = "forum-brain 0.1.5";
+const PLUGIN_VERSION = "forum-brain 0.1.6";
 const LAST_KEY = "lastExport:";
 const FORUM_TYPES = [15, 16]; // GUILD_FORUM, GUILD_MEDIA
 const THREAD_TYPES = [11, 12]; // public thread, private thread
@@ -786,6 +786,7 @@ async function exportThread(ctx) {
   const hasReceiver = String(settings.receiverUrl || "").trim() !== "";
   const syncUrl = getChryyptSyncUrl();
   let delivered = false;
+  let syncFailed = false;
   if (hasReceiver || !syncUrl) {
     try {
       await deliverDoc(doc);
@@ -803,6 +804,7 @@ async function exportThread(ctx) {
       try {
         await syncToChryyptServer(doc.snapshot, syncUrl);
       } catch (err) {
+        syncFailed = true;
         plog("Chryypt-OS sync failed for " + thread.id + ": " + ((err && err.message) || err));
       }
     }
@@ -811,7 +813,8 @@ async function exportThread(ctx) {
     delivered = true;
   }
   if (delivered) {
-    phoenix.storage.set(LAST_KEY + thread.id, fetched.newestId || thread.id);
+    // "" matches no message id, so a failed Chryypt-OS sync is retried on the next run.
+    phoenix.storage.set(LAST_KEY + thread.id, syncFailed ? "" : fetched.newestId || thread.id);
     stats.exported += 1;
     plog("exported " + doc.path);
   }
@@ -1166,4 +1169,4 @@ if (typeof phoenix.onUnload === "function") {
   });
 }
 
-plog("forum-brain 0.1.5 loaded");
+plog("forum-brain 0.1.6 loaded");

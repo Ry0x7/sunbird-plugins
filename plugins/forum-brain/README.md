@@ -75,7 +75,7 @@ finish with an OS notification.
 | Sync exported threads to Chryypt-OS | on | Push a snapshot (last 50 messages, no user IDs or tokens) of each exported thread to the loopback Chryypt-OS server. Turn off to stop sending. |
 | Include bot messages | on | Off skips bot/webhook messages entirely. |
 | Include reactions | on | Adds a compact `*reactions: ...*` line. |
-| Skip unchanged threads | on | Bulk runs skip threads with no new messages since the last export, so re-running a backfill only fetches what changed. Turn it off once to force a full re-export. |
+| Skip unchanged threads | on | Bulk runs skip threads with no new messages since the last export, so re-running a backfill only fetches what changed. A thread whose Chryypt-OS sync failed is retried on the next run. Turn it off once to force a full re-export. |
 | Delay between API calls | 150 ms | Throttle for staying under Discord rate limits. Raise it if you are in many guilds. |
 
 ### When things go wrong
