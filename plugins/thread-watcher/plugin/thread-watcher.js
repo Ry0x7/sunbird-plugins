@@ -1,11 +1,11 @@
 // @description Watch channels and forums for new or reopened threads with click-to-jump notifications and optional webhook alerts
-// @version 0.1.5
+// @version 0.1.6
 // @author Ry0x7
 // @permissions discord gateway http
 
 "use strict";
 
-const VERSION = "0.1.5";
+const VERSION = "0.1.6";
 const STORE_KEY = "threadWatcher:channels:v1";
 const WATCHED_KEY = "threadWatcher:watchedIds:v1";
 const ASSIST_WEBHOOK_KEY = "threadWatcher:assistWebhookUrl:v1";
@@ -1103,7 +1103,9 @@ async function assistThread(channelId, replyFn) {
       say(
         "Thread Assist failed" +
           (detail ? " (" + detail + ")" : "") +
-          ". Check webhook URL and receiver logs."
+          (detail === "draft_generation_unavailable"
+            ? ". Check the text generation model in Chryypt-OS settings."
+            : ". Check webhook URL and receiver logs.")
       );
     } else if (res.body && res.body.ignored) {
       say(
