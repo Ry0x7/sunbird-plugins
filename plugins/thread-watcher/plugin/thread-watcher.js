@@ -9,7 +9,6 @@ const VERSION = "0.1.6";
 const STORE_KEY = "threadWatcher:channels:v1";
 const WATCHED_KEY = "threadWatcher:watchedIds:v1";
 const ASSIST_WEBHOOK_KEY = "threadWatcher:assistWebhookUrl:v1";
-const ASSIST_TARGET_CHANNEL_KEY = "threadWatcher:assistTargetChannelId:v1";
 const ASSIST_MENTION_USER_KEY = "threadWatcher:assistMentionUserId:v1";
 const THREAD_TYPES = [11, 12];
 const MAX_TRACKED = 500;
@@ -105,18 +104,6 @@ const settings = phoenix.settings.define({
     type: "text",
     title: "AI assist mention user ID (optional)",
     description: "Optional Discord user ID (or <@id>) to mention instead of your auto-detected Discord session ID.",
-    default: "",
-  },
-  assistDirectMessage: {
-    type: "switch",
-    title: "DM me on Thread Assist",
-    description: "Deliver Thread Assist replies directly to your DMs instead of the configured target channel.",
-    default: true,
-  },
-  assistTargetChannelId: {
-    type: "text",
-    title: "AI assist target channel ID (optional)",
-    description: "Optional Discord channel ID to receive AI assist drafts when DM me on Thread Assist is turned off.",
     default: "",
   },
   testWebhook: {
@@ -333,22 +320,6 @@ function getAssistWebhookUrl() {
     try {
       const stored = phoenix.storage.get(ASSIST_WEBHOOK_KEY);
       if (typeof stored === "string" && stored.trim()) return normalizeWebhookUrl(stored);
-    } catch (err) {
-      // Ignore storage read errors.
-    }
-  }
-  return "";
-}
-
-function getAssistTargetChannelId() {
-  const fromSetting = String(settings.assistTargetChannelId || "").trim();
-  if (fromSetting) return fromSetting.replace(/^<#(\d+)>$/, "$1");
-  if (phoenix.storage && typeof phoenix.storage.get === "function") {
-    try {
-      const stored = phoenix.storage.get(ASSIST_TARGET_CHANNEL_KEY);
-      if (typeof stored === "string" && stored.trim()) {
-        return stored.trim().replace(/^<#(\d+)>$/, "$1");
-      }
     } catch (err) {
       // Ignore storage read errors.
     }
@@ -1011,8 +982,6 @@ async function postThreadAssist(ch, options) {
   const resolvedTags = appliedTags.map((tagId) => channelMeta.tags[tagId]).filter(Boolean);
   const resolvedGuildId = guildId || channelMeta.guildId || "";
 
-  const directMessage = settings.assistDirectMessage !== false;
-  const targetChannelId = directMessage ? "" : getAssistTargetChannelId();
   const mentionUserId = resolveAssistMentionUserId(options.meId);
   const shouldMention = settings.assistMentionMe !== false && Boolean(mentionUserId);
   const rawThreadUrl = threadWebUrl(resolvedGuildId, channelId);
@@ -1049,11 +1018,10 @@ async function postThreadAssist(ch, options) {
     timestamp: new Date().toISOString(),
   };
   if (shouldMention) assistPayload.mention_user_id = mentionUserId;
-  if (directMessage && mentionUserId) assistPayload.dm_user_id = mentionUserId;
+  if (mentionUserId) assistPayload.dm_user_id = mentionUserId;
   if (options.triggerRoot) {
     assistPayload.trigger_message = formatScrapedMessage(options.triggerRoot, options.meId, requesterId);
   }
-  if (targetChannelId) assistPayload.target_channel_id = targetChannelId;
   return await postJson(options.assistUrl, assistPayload);
 }
 
