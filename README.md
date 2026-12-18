@@ -9,6 +9,7 @@ no build step. This library supersedes the standalone `sunbird-forum-brain` and
 
 | Plugin | What it does | Docs |
 |---|---|---|
+| **channel-extractor** | Extracts channel messages and full embeds (such as changelogs) to a local webhook via right-click, `/extract-channel`, or live watch, with dedupe and rate limiting. | [plugins/channel-extractor](plugins/channel-extractor/README.md) |
 | **forum-brain** | Exports Discord forum threads directly to Chryypt-OS (or an optional local Markdown receiver). Triggers: channel right-click menu, `/export-forum`, `/export-guild`, `/export-all`, plus a message action. | [plugins/forum-brain](plugins/forum-brain/README.md) |
 | **thread-favorites** | Favorite channels from the right-click menu and see all their threads on one dedicated page, newest first, refreshing live. | [plugins/thread-favorites](plugins/thread-favorites/README.md) |
 | **thread-watcher** | Watch channels and forums via gateway events for new or reopened threads, with keyword/tag filters, click-to-jump notifications, and optional webhook alerts. | [plugins/thread-watcher](plugins/thread-watcher/README.md) |
@@ -24,6 +25,7 @@ https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/index.json
 
 Then install either plugin from the list. Or install a file directly with **+ URL**:
 
+- channel-extractor: `https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/plugins/channel-extractor/plugin/channel-extractor.js`
 - forum-brain: `https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/plugins/forum-brain/plugin/forum-brain.js`
 - thread-favorites: `https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/plugins/thread-favorites/plugin/thread-favorites.js`
 - thread-watcher: `https://raw.githubusercontent.com/Ry0x7/sunbird-plugins/main/plugins/thread-watcher/plugin/thread-watcher.js`
@@ -37,6 +39,9 @@ its local receiver (`node receiver/brain-receiver.mjs`), see its README.
 ```
 index.json                          library index Sunbird reads
 plugins/
+  channel-extractor/
+    plugin/channel-extractor.js     the plugin (single file, permissions: discord gateway http)
+    test/                           extraction, dedupe, rate limit, live watch and header tests
   forum-brain/
     plugin/forum-brain.js           the plugin (single file, permissions: discord http)
     receiver/brain-receiver.mjs     localhost file writer it POSTs exports to

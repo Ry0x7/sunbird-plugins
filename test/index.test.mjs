@@ -11,6 +11,10 @@ const INDEX_URL =
 const index = JSON.parse(readFileSync(path.join(ROOT, "index.json"), "utf8"));
 
 const EXPECTED = {
+  "channel-extractor": {
+    url: "plugins/channel-extractor/plugin/channel-extractor.js",
+    permissions: "discord gateway http",
+  },
   "forum-brain": {
     url: "plugins/forum-brain/plugin/forum-brain.js",
     permissions: "discord http",
