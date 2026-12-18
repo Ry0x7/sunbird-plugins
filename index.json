@@ -1,5 +1,10 @@
 [
   {
+    "name": "channel-extractor",
+    "description": "Extract channel messages and full embeds, such as changelogs, to a local webhook on demand or live",
+    "url": "plugins/channel-extractor/plugin/channel-extractor.js"
+  },
+  {
     "name": "forum-brain",
     "description": "Export Discord forum threads directly to Chryypt-OS (or optional local Markdown receiver)",
     "url": "plugins/forum-brain/plugin/forum-brain.js"
